@@ -11,9 +11,9 @@
 #include <cstring>
 #include <vector>
 
-namespace eu4_jit {
+namespace ckit::jit {
 
-using namespace eu4_accel;
+using namespace ckit::ir;
 
 namespace {
 
@@ -200,7 +200,7 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes) {
     uil.code_cnt  = 0;
     uil.frame_reg = 0;
 
-    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileHoi4FormulaToX64()
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileFormulaToX64()
     UnwindInfoFormula uif{};
     uif.ver_flags = 1;
     uif.prolog_sz = 14;
@@ -223,7 +223,7 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes) {
     memcpy(slab->rw_base + 64, &uif, sizeof(uif));
     slab->used = 96;
 
-    eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
+    eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
 
     EnsureRtlGrowableTableProbedLocked();
     if (g_fn_rtl_add_gft) {
@@ -1589,7 +1589,7 @@ JitFixedMulI64Fn CompileFixedMulScaleI64(int64_t scale) {
     return reinterpret_cast<JitFixedMulI64Fn>(mem);
 }
 
-JitHoi4FormulaFn CompileHoi4FormulaToX64(const Hoi4FormulaDesc& desc) {
+JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
     if (desc.node_count > 128u) return nullptr;
     if (desc.node_count > 0u && !desc.nodes) return nullptr;
 
@@ -1607,7 +1607,7 @@ JitHoi4FormulaFn CompileHoi4FormulaToX64(const Hoi4FormulaDesc& desc) {
         if (!mem) return nullptr;
         g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
         g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
-        return reinterpret_cast<JitHoi4FormulaFn>(mem);
+        return reinterpret_cast<JitFormulaFn>(mem);
     }
 
     bool need_magic_div = false;
@@ -1768,17 +1768,17 @@ JitHoi4FormulaFn CompileHoi4FormulaToX64(const Hoi4FormulaDesc& desc) {
 
     g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
     g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
-    return reinterpret_cast<JitHoi4FormulaFn>(mem);
+    return reinterpret_cast<JitFormulaFn>(mem);
 }
 
-JitHoi4AndTriggerFn CompileHoi4AndTriggerToX64(const Hoi4AndChildDesc* children,
+JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                                                uint32_t count,
-                                               Hoi4TrigBoolMode mode) {
+                                               TrigBoolMode mode) {
     if (count > 64u) return nullptr;
     if (count > 0u && !children) return nullptr;
 
-    const bool default_true = (mode != Hoi4TrigBoolMode::Or);
-    const bool skip_if_nz   = (mode == Hoi4TrigBoolMode::And);
+    const bool default_true = (mode != TrigBoolMode::Or);
+    const bool skip_if_nz   = (mode == TrigBoolMode::And);
 
     X64Asm a;
     if (count == 0u) {
@@ -1793,7 +1793,7 @@ JitHoi4AndTriggerFn CompileHoi4AndTriggerToX64(const Hoi4AndChildDesc* children,
         if (!mem) return nullptr;
         g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
         g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
-        return reinterpret_cast<JitHoi4AndTriggerFn>(mem);
+        return reinterpret_cast<JitBoolTriggerFn>(mem);
     }
 
     a.code.reserve(48u + static_cast<size_t>(count) * 64u);
@@ -1869,7 +1869,7 @@ JitHoi4AndTriggerFn CompileHoi4AndTriggerToX64(const Hoi4AndChildDesc* children,
 
     g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
     g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
-    return reinterpret_cast<JitHoi4AndTriggerFn>(mem);
+    return reinterpret_cast<JitBoolTriggerFn>(mem);
 }
 
 void ShutdownJit(bool process_terminating) noexcept {

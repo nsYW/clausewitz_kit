@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace eu4_ctfi {
+namespace ckit::ctfi {
 
 namespace {
 

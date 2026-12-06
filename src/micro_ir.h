@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace eu4_accel {
+namespace ckit::ir {
 
 constexpr uint32_t kMaxProvinces     = 16384;
 constexpr uint32_t kMaxCountries     = 4096;
@@ -139,6 +139,4 @@ struct CompiledTrigger {
 
 }
 
-namespace ckit {
-namespace ir = ::eu4_accel;
-}
+

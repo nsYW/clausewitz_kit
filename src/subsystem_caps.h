@@ -401,11 +401,11 @@ private:
                         }
                         const uint32_t rva = sym_rvas[sid];
                         if (gate && gate->check_foreign_hook && gate->host_base != 0u) {
-                            const auto ti = eu4_compat::InspectTargetOwnership(
+                            const auto ti = eng::compat::InspectTargetOwnership(
                                 gate->host_base + static_cast<uintptr_t>(rva), gate->host_base);
-                            if (ti.kind == eu4_compat::OwnerKind::ForeignModule ||
-                                ti.kind == eu4_compat::OwnerKind::ForeignAnonymous ||
-                                ti.kind == eu4_compat::OwnerKind::Unreadable) {
+                            if (ti.kind == eng::compat::OwnerKind::ForeignModule ||
+                                ti.kind == eng::compat::OwnerKind::ForeignAnonymous ||
+                                ti.kind == eng::compat::OwnerKind::Unreadable) {
                                 s.reason    = CapDisableReason::ForeignHook;
                                 s.failed_id = sid;
                                 ok = false;

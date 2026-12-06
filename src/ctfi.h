@@ -6,7 +6,7 @@
 #include <vector>
 #include "sig_engine.h"
 
-namespace eu4_ctfi {
+namespace ckit::ctfi {
 
 struct StaticTokenTable {
     std::unordered_map<std::string, std::vector<uint32_t>> name_to_ids;
@@ -44,11 +44,3 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
 
 }
 
-namespace ckit::ctfi {
-using eu4_ctfi::StaticTokenTable;
-using eu4_ctfi::TokenDiscoveryConfig;
-using eu4_ctfi::kRegRdx;
-using eu4_ctfi::kRegR8;
-using eu4_ctfi::DiscoverStaticTokenTable;
-using eu4_ctfi::EvalFactoryForToken;
-}

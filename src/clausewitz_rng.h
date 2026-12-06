@@ -17,8 +17,8 @@ __forceinline uint32_t Mt19937NextFast(int32_t* state, int32_t* idx_ptr, bool ha
         return static_cast<uint32_t>(y);
     }
     return has_avx2
-        ? eu4_var_simd::Mt19937NextClausewitzAvx2(state, idx_ptr)
-        : eu4_var_simd::Mt19937NextClausewitzScalar(state, idx_ptr);
+        ? algo::bitset_simd::Mt19937NextClausewitzAvx2(state, idx_ptr)
+        : algo::bitset_simd::Mt19937NextClausewitzScalar(state, idx_ptr);
 }
 
 }

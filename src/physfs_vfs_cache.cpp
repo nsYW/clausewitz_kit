@@ -945,12 +945,12 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
         return false;
     }
 
-    const auto ti = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(pre_orig), host_base);
+    const auto ti = eng::compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(pre_orig), host_base);
     const bool unsafe_target =
-        (ti.kind == eu4_compat::OwnerKind::Unreadable) ||
-        (ti.kind == eu4_compat::OwnerKind::SelfHook) ||
-        (ti.kind == eu4_compat::OwnerKind::ForeignAnonymous) ||
-        (ti.kind == eu4_compat::OwnerKind::ForeignModule && !IsTrustedSystemFileApiModule(ti.owner_mod));
+        (ti.kind == eng::compat::OwnerKind::Unreadable) ||
+        (ti.kind == eng::compat::OwnerKind::SelfHook) ||
+        (ti.kind == eng::compat::OwnerKind::ForeignAnonymous) ||
+        (ti.kind == eng::compat::OwnerKind::ForeignModule && !IsTrustedSystemFileApiModule(ti.owner_mod));
     if (unsafe_target) {
         g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
         g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
