@@ -121,6 +121,9 @@ bool InstallStartupSeqReadHintIat(uintptr_t host_base,
                                   const PhysfsVfsCache* cache,
                                   bool pinned_permanent = true);
 
+using StartupReadObserverFn = void(*)(const wchar_t* path) noexcept;
+void SetStartupReadObserver(StartupReadObserverFn cb) noexcept;
+
 void DetachStartupSeqReadHintIat() noexcept;
 
 }

@@ -993,6 +993,7 @@ using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUT
 
 std::atomic<const PhysfsVfsCache*> g_seq_cache{nullptr};
 std::atomic<FnCreateFileW>         g_orig_create_file_w{nullptr};
+std::atomic<StartupReadObserverFn> g_startup_read_observer{nullptr};
 SRWLOCK                            g_seq_install_lock = SRWLOCK_INIT;
 
 HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
@@ -1009,6 +1010,11 @@ HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
             (dwFlagsAndAttributes & (FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED |
                                      FILE_FLAG_NO_BUFFERING | FILE_FLAG_BACKUP_SEMANTICS)) == 0u) {
             dwFlagsAndAttributes |= FILE_FLAG_SEQUENTIAL_SCAN;
+            if (lpFileName) {
+                if (const StartupReadObserverFn obs = g_startup_read_observer.load(std::memory_order_acquire)) {
+                    obs(lpFileName);
+                }
+            }
         }
     }
     const FnCreateFileW orig = g_orig_create_file_w.load(std::memory_order_acquire);
@@ -1062,7 +1068,12 @@ bool InstallStartupSeqReadHintIat(uintptr_t host_base,
     return true;
 }
 
+void SetStartupReadObserver(StartupReadObserverFn cb) noexcept {
+    g_startup_read_observer.store(cb, std::memory_order_release);
+}
+
 void DetachStartupSeqReadHintIat() noexcept {
+    g_startup_read_observer.store(nullptr, std::memory_order_release);
     g_seq_cache.store(nullptr, std::memory_order_seq_cst);
 }
 
