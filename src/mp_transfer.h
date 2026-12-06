@@ -127,6 +127,7 @@ private:
         uint32_t  backpressure_streak = 0;
         double    last_progress_sec   = 0.0;
         bool      backpressure_paused = false;
+        bool      in_retransmit_probe = false;
         bool      active              = false;
     };
 
@@ -138,8 +139,8 @@ private:
     TransferSlot     slots_[kMaxTrackedTransfers]{};
 
     std::atomic<uint32_t> active_send_count_{0};
-    std::atomic<int64_t>  last_rx_ms_{0};
-    std::atomic<int64_t>  rx_flush_grace_ms_{250};
+    std::atomic<int64_t>  last_rx_ms_{INT64_MIN};
+    std::atomic<int64_t>  rx_flush_grace_ms_{3000};
 
     std::atomic<uint64_t> stats_started_{0};
     std::atomic<uint64_t> stats_completed_{0};

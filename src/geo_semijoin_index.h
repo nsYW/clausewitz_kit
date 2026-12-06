@@ -1,6 +1,14 @@
 #pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -17,26 +25,15 @@ namespace eng::cw {
 template <size_t NumLayers = 4u, uint32_t CacheSz = 16384u>
 class GeoSemiJoinIndex {
     static_assert(NumLayers >= 1u && NumLayers <= 8u, "NumLayers must be in [1, 8]");
-    static_assert((CacheSz & (CacheSz - 1u)) == 0u, "CacheSz must be a power of 2");
-    static constexpr uint32_t kCacheMask = CacheSz - 1u;
+    static_assert(CacheSz >= 2u && (CacheSz & (CacheSz - 1u)) == 0u, "CacheSz must be a power of 2 >= 2");
+    static constexpr uint32_t kCacheMask  = CacheSz - 1u;
+    static constexpr uint32_t kCacheShift = 64u - static_cast<uint32_t>(std::countr_zero(CacheSz));
 
     struct ListSlot {
         std::atomic<uintptr_t>      trig_ptr{0};
         const std::vector<int32_t>* list_ptr = nullptr;
         uint8_t                     status   = 0;
     };
-
-    __forceinline static void SpinLock(std::atomic_flag& f) noexcept {
-        while (f.test_and_set(std::memory_order_acquire)) {
-#if defined(_M_X64) || defined(__x86_64__)
-            _mm_pause();
-#endif
-        }
-    }
-
-    __forceinline static void SpinUnlock(std::atomic_flag& f) noexcept {
-        f.clear(std::memory_order_release);
-    }
 
 public:
     struct Snapshot {
@@ -50,8 +47,8 @@ public:
         std::unordered_map<const void*, std::vector<int32_t>> layers[NumLayers];
         std::vector<std::unique_ptr<std::vector<int32_t>>>    owned_unions;
 
-        ListSlot         cache[CacheSz]{};
-        std::atomic_flag cache_lock = ATOMIC_FLAG_INIT;
+        ListSlot cache[CacheSz]{};
+        SRWLOCK  cache_lock = SRWLOCK_INIT;
 
         void AddEntry(size_t layer, const void* group_ptr, int32_t item_id, bool dedup_back = false) {
             if (layer >= NumLayers || !group_ptr) return;
@@ -62,7 +59,8 @@ public:
         }
 
         __forceinline bool LookupCached(uintptr_t key, const std::vector<int32_t>*& out_list, uint8_t& out_status) const noexcept {
-            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 50) & kCacheMask;
+            if (key == 0u) return false;
+            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> kCacheShift) & kCacheMask;
             for (uint32_t p = 0; p < 8u; ++p) {
                 const ListSlot& s = cache[(s0 + p) & kCacheMask];
                 const uintptr_t cur = s.trig_ptr.load(std::memory_order_acquire);
@@ -84,8 +82,11 @@ public:
                 auto it = layers[layer].find(target_ptr);
                 list_ptr = (it != layers[layer].end()) ? &it->second : &empty_ids;
             }
-            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 50) & kCacheMask;
-            SpinLock(cache_lock);
+            if (key == 0u) {
+                return (status == 1u) ? list_ptr : nullptr;
+            }
+            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> kCacheShift) & kCacheMask;
+            AcquireSRWLockExclusive(&cache_lock);
             for (uint32_t p = 0; p < 8u; ++p) {
                 ListSlot& s = cache[(s0 + p) & kCacheMask];
                 const uintptr_t cur = s.trig_ptr.load(std::memory_order_relaxed);
@@ -97,15 +98,16 @@ public:
                 }
                 if (cur == key) break;
             }
-            SpinUnlock(cache_lock);
+            ReleaseSRWLockExclusive(&cache_lock);
             return (status == 1u) ? list_ptr : nullptr;
         }
 
         const std::vector<int32_t>* CacheUnionResult(uintptr_t key, std::vector<int32_t>&& merged, uint8_t status, bool& out_exact) {
             out_exact = false;
-            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> 50) & kCacheMask;
+            if (key == 0u) return nullptr;
+            const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> kCacheShift) & kCacheMask;
             const std::vector<int32_t>* pub = nullptr;
-            SpinLock(cache_lock);
+            AcquireSRWLockExclusive(&cache_lock);
             for (uint32_t p = 0; p < 8u; ++p) {
                 ListSlot& s = cache[(s0 + p) & kCacheMask];
                 const uintptr_t cur = s.trig_ptr.load(std::memory_order_relaxed);
@@ -114,7 +116,7 @@ public:
                         out_exact = (s.status == 1u);
                         pub = s.list_ptr;
                     }
-                    SpinUnlock(cache_lock);
+                    ReleaseSRWLockExclusive(&cache_lock);
                     return pub;
                 }
                 if (cur == 0u) {
@@ -131,21 +133,102 @@ public:
                     s.status   = status;
                     s.trig_ptr.store(key, std::memory_order_release);
                     out_exact = (status == 1u);
-                    SpinUnlock(cache_lock);
+                    ReleaseSRWLockExclusive(&cache_lock);
                     return pub;
                 }
             }
-            SpinUnlock(cache_lock);
+            ReleaseSRWLockExclusive(&cache_lock);
             return nullptr;
         }
     };
 
+    class ReadGuard {
+    public:
+        ReadGuard() noexcept = default;
+        ReadGuard(const GeoSemiJoinIndex* owner, Snapshot* snap) noexcept
+            : owner_(owner), snap_(snap) {}
+        ~ReadGuard() noexcept { Reset(); }
+
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+
+        ReadGuard(ReadGuard&& o) noexcept : owner_(o.owner_), snap_(o.snap_) {
+            o.owner_ = nullptr;
+            o.snap_  = nullptr;
+        }
+        ReadGuard& operator=(ReadGuard&& o) noexcept {
+            if (this != &o) {
+                Reset();
+                owner_   = o.owner_;
+                snap_    = o.snap_;
+                o.owner_ = nullptr;
+                o.snap_  = nullptr;
+            }
+            return *this;
+        }
+
+        Snapshot* Get() const noexcept { return snap_; }
+        Snapshot* operator->() const noexcept { return snap_; }
+        explicit operator bool() const noexcept { return snap_ != nullptr; }
+
+        void Reset() noexcept {
+            if (owner_) {
+                owner_->EndRead();
+                owner_ = nullptr;
+                snap_  = nullptr;
+            }
+        }
+
+    private:
+        const GeoSemiJoinIndex* owner_ = nullptr;
+        Snapshot*               snap_  = nullptr;
+    };
+
 private:
-    std::atomic<Snapshot*> cur_{nullptr};
-    std::atomic_flag       build_lock_ = ATOMIC_FLAG_INIT;
-    std::vector<Snapshot*> retired_;
+    std::atomic<Snapshot*>        cur_{nullptr};
+    mutable std::atomic<uint32_t> active_readers_{0};
+    SRWLOCK                       build_lock_ = SRWLOCK_INIT;
+    std::vector<Snapshot*>        retired_;
+
+    void DrainActiveReaders() const noexcept {
+        FlushProcessWriteBuffers();
+        for (uint32_t spin = 0; spin < 1024u; ++spin) {
+            if (active_readers_.load(std::memory_order_acquire) == 0u) return;
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        for (uint32_t wait = 0; wait < 250u; ++wait) {
+            if (active_readers_.load(std::memory_order_acquire) == 0u) return;
+            if (wait < 16u) {
+                SwitchToThread();
+            } else {
+                Sleep(1);
+            }
+        }
+    }
 
 public:
+    GeoSemiJoinIndex() = default;
+    GeoSemiJoinIndex(const GeoSemiJoinIndex&) = delete;
+    GeoSemiJoinIndex& operator=(const GeoSemiJoinIndex&) = delete;
+
+    ~GeoSemiJoinIndex() noexcept {
+        Reset(false);
+        Snapshot* leftover_cur = cur_.exchange(nullptr, std::memory_order_acq_rel);
+        delete leftover_cur;
+        for (Snapshot* p : retired_) delete p;
+        retired_.clear();
+    }
+
+    void BeginRead() const noexcept {
+        active_readers_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    void EndRead() const noexcept {
+        active_readers_.fetch_sub(1u, std::memory_order_release);
+    }
+
     template <typename BuildFn>
     Snapshot* GetOrBuild(uint64_t ses_ep, uintptr_t state_ptr, uintptr_t items_ptr, int32_t items_cnt, BuildFn&& builder) {
         Snapshot* cur = cur_.load(std::memory_order_acquire);
@@ -153,16 +236,17 @@ public:
             cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
             return cur;
         }
-        SpinLock(build_lock_);
+        std::vector<Snapshot*> to_delete;
+        AcquireSRWLockExclusive(&build_lock_);
         cur = cur_.load(std::memory_order_relaxed);
         if (cur && cur->ses_ep == ses_ep && cur->state_ptr == state_ptr &&
             cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
-            SpinUnlock(build_lock_);
+            ReleaseSRWLockExclusive(&build_lock_);
             return cur;
         }
         auto* snap = new (std::nothrow) Snapshot();
         if (!snap) {
-            SpinUnlock(build_lock_);
+            ReleaseSRWLockExclusive(&build_lock_);
             return nullptr;
         }
         snap->ses_ep    = ses_ep;
@@ -170,10 +254,37 @@ public:
         snap->items_ptr = items_ptr;
         snap->items_cnt = items_cnt;
         builder(*snap);
+        cur_.store(snap, std::memory_order_seq_cst);
         if (cur) retired_.push_back(cur);
-        cur_.store(snap, std::memory_order_release);
-        SpinUnlock(build_lock_);
+        if (!retired_.empty() && active_readers_.load(std::memory_order_acquire) == 0u) {
+            FlushProcessWriteBuffers();
+            if (active_readers_.load(std::memory_order_acquire) == 0u) {
+                to_delete.swap(retired_);
+            }
+        }
+        ReleaseSRWLockExclusive(&build_lock_);
+        for (Snapshot* p : to_delete) delete p;
         return snap;
+    }
+
+    template <typename BuildFn>
+    ReadGuard AcquireOrBuild(uint64_t ses_ep, uintptr_t state_ptr, uintptr_t items_ptr, int32_t items_cnt, BuildFn&& builder) {
+        BeginRead();
+        Snapshot* cur = cur_.load(std::memory_order_acquire);
+        if (cur && cur->ses_ep == ses_ep && cur->state_ptr == state_ptr &&
+            cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
+            return ReadGuard(this, cur);
+        }
+        EndRead();
+        Snapshot* built = GetOrBuild(ses_ep, state_ptr, items_ptr, items_cnt, std::forward<BuildFn>(builder));
+        if (!built) return ReadGuard();
+        BeginRead();
+        Snapshot* latest = cur_.load(std::memory_order_acquire);
+        if (!latest) {
+            EndRead();
+            return ReadGuard();
+        }
+        return ReadGuard(this, latest);
     }
 
     void Reset(bool process_terminating = false) noexcept {
@@ -181,12 +292,17 @@ public:
             cur_.store(nullptr, std::memory_order_relaxed);
             return;
         }
-        SpinLock(build_lock_);
-        Snapshot* cur = cur_.exchange(nullptr, std::memory_order_acq_rel);
-        delete cur;
-        for (Snapshot* p : retired_) delete p;
-        retired_.clear();
-        SpinUnlock(build_lock_);
+        std::vector<Snapshot*> to_delete;
+        AcquireSRWLockExclusive(&build_lock_);
+        Snapshot* cur = cur_.exchange(nullptr, std::memory_order_seq_cst);
+        if (cur) retired_.push_back(cur);
+        DrainActiveReaders();
+        FlushProcessWriteBuffers();
+        if (active_readers_.load(std::memory_order_acquire) == 0u) {
+            to_delete.swap(retired_);
+        }
+        ReleaseSRWLockExclusive(&build_lock_);
+        for (Snapshot* p : to_delete) delete p;
     }
 };
 

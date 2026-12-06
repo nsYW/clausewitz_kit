@@ -21,6 +21,12 @@ struct WindowStateTransition {
     bool became_active_fg   = false;
 };
 
+struct PacingTelemetry {
+    uint64_t camera_events      = 0u;
+    uint64_t interactive_frames = 0u;
+    uint64_t throttled_frames   = 0u;
+};
+
 class GovernorCore {
 public:
     void Init(const GovernorPolicy& policy);
@@ -32,6 +38,10 @@ public:
     void NotifyRenderCompleted() noexcept;
     void NotifyRenderCompletedAt(double now_ms) noexcept;
     void ResetRenderThrottle() noexcept;
+
+    // Cross-thread UI input heartbeat for decoupled sim threads (avoids thread-local GetQueueStatus).
+    void NotifyUiInput() noexcept;
+    bool HasRecentUiInput(uint64_t window_ms) const noexcept;
 
     bool IsSimRecentlyActive(double now_ms, double window_ms = 2000.0) const noexcept;
     bool HasPendingUserInputMessage() const noexcept;
@@ -57,7 +67,21 @@ public:
 
     const GovernorPolicy& Policy() const noexcept { return policy_; }
 
+    // Input-First Pacing (FrameGovernor v2): keeps camera pan/zoom/scroll/drag
+    // responsive without moving CSession::Update off the main thread (100% SP + MP safe).
+    void notify_camera_input(uint64_t now_us) noexcept;
+    [[nodiscard]] bool is_camera_interactive(uint64_t now_us, uint64_t hold_window_us = 250000ULL) const noexcept;
+    [[nodiscard]] uint32_t recommended_present_interval_ms(
+        uint64_t now_us,
+        uint32_t idle_interval_ms,
+        uint32_t interactive_interval_ms = 16u,
+        uint64_t hold_window_us = 250000ULL) const noexcept;
+    [[nodiscard]] PacingTelemetry pacing_telemetry() const noexcept;
+    void reset_pacing_telemetry() noexcept;
+
 private:
+    static constexpr uint64_t kNoCameraInputUs = ~0ULL;
+
     static uint64_t DoubleToBits(double d) noexcept;
     static double   BitsToDouble(uint64_t u) noexcept;
 
@@ -70,6 +94,11 @@ private:
     std::atomic<uint64_t> last_peek_ms_bits_{0};
     std::atomic<bool>     app_minimized_{false};
     std::atomic<bool>     app_unfocused_{false};
+    std::atomic<uint64_t> last_ui_input_tick_ms_{0};
+    std::atomic<uint64_t> last_camera_input_us_{kNoCameraInputUs};
+    std::atomic<uint64_t> pacing_camera_events_{0};
+    mutable std::atomic<uint64_t> pacing_interactive_frames_{0};
+    mutable std::atomic<uint64_t> pacing_throttled_frames_{0};
 };
 
 }

@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include "physfs_vfs_cache.h"
+#include "compat_shield.h"
+#include "hook_util.h"
 #include "umbra_map.h"
 #include <cstring>
 #include <unordered_map>
@@ -32,10 +35,113 @@ struct CachedFileEntry {
 };
 
 struct CachedDir {
-    bool exists = false;
-    bool has_case_collision = false;
+    bool  exists = false;
+    bool  has_case_collision = false;
+    DWORD dir_err = ERROR_PATH_NOT_FOUND;
     std::unordered_map<std::string, CachedFileEntry, TransparentSvHash, TransparentSvEq> entries;
 };
+
+using FnGetFileAttributesExW = BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+
+std::atomic<FnGetFileAttributesExW> g_orig_get_file_attr_ex_w{nullptr};
+std::atomic<PhysfsVfsCache*>        g_iat_vfs_cache{nullptr};
+std::atomic<ULONGLONG>              g_iat_install_tick_ms{0};
+std::atomic<uint32_t>               g_iat_active_calls{0};
+SRWLOCK                             g_iat_install_lock = SRWLOCK_INIT;
+constexpr ULONGLONG                 kStartupAutoReclaimMs = 180000ULL;
+
+void DrainActiveIatCalls() noexcept {
+    FlushProcessWriteBuffers();
+    for (uint32_t spin = 0; spin < 1024u; ++spin) {
+        if (g_iat_active_calls.load(std::memory_order_acquire) == 0u) return;
+        _mm_pause();
+    }
+    for (uint32_t wait = 0; wait < 250u; ++wait) {
+        if (g_iat_active_calls.load(std::memory_order_acquire) == 0u) return;
+        if (wait < 16u) {
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
+bool IsTrustedSystemFileApiModule(const char* mod_name) noexcept {
+    if (!mod_name || !mod_name[0]) return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + 32) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + 32) : *b;
+            if (ca != cb) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    auto starts_ci = [](const char* a, const char* prefix) noexcept {
+        while (*prefix) {
+            if (!*a) return false;
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + 32) : *a;
+            char cb = (*prefix >= 'A' && *prefix <= 'Z') ? static_cast<char>(*prefix + 32) : *prefix;
+            if (ca != cb) return false;
+            ++a;
+            ++prefix;
+        }
+        return true;
+    };
+    return eq_ci(mod_name, "kernel32.dll") ||
+           eq_ci(mod_name, "kernelbase.dll") ||
+           eq_ci(mod_name, "ntdll.dll") ||
+           starts_ci(mod_name, "api-ms-win-") ||
+           starts_ci(mod_name, "ext-ms-win-");
+}
+
+std::string NormalizePathLower(std::string_view src) {
+    std::string out;
+    out.reserve(src.size() + 1u);
+    bool prev_sep = false;
+    for (char raw : src) {
+        char ch = (raw == '/') ? '\\' : raw;
+        if (ch == '\\') {
+            if (prev_sep) continue;
+            prev_sep = true;
+        } else {
+            prev_sep = false;
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string NormalizeDirPrefixLower(std::string_view src) {
+    std::string out = NormalizePathLower(src);
+    if (!out.empty() && out.back() != '\\') {
+        out.push_back('\\');
+    }
+    return out;
+}
+
+bool ContainsSaveGamesPathW(LPCWSTR path) noexcept {
+    if (!path) return false;
+    static constexpr char kNeedle[] = "save games";
+    constexpr size_t kNeedleLen = sizeof(kNeedle) - 1u;
+    for (const wchar_t* p = path; *p; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            const wchar_t* q = p + 1;
+            size_t k = 0;
+            for (; k < kNeedleLen && q[k]; ++k) {
+                wchar_t wc = q[k];
+                if (wc >= L'A' && wc <= L'Z') wc = static_cast<wchar_t>(wc + 32);
+                if (wc != static_cast<wchar_t>(kNeedle[k])) break;
+            }
+            if (k == kNeedleLen && (q[k] == L'\\' || q[k] == L'/' || q[k] == L'\0')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 bool HasPathSeg(const char* norm, size_t nlen, const char* seg) {
     size_t slen = std::strlen(seg);
@@ -56,7 +162,7 @@ bool IsAllowedUserSubdir(const char* sub) {
         "decisions\\", "missions\\", "localisation\\",
         "music\\", "sound\\", "dlc\\", "tutorial\\",
         "customizable_localization\\", "scripted_effects\\", "scripted_triggers\\",
-        "fonts\\", "hints\\", "loadingscreens\\"
+        "hints\\", "loadingscreens\\"
     };
     for (const char* prefix : kRoSubdirs) {
         size_t plen_k = std::strlen(prefix);
@@ -94,6 +200,7 @@ CachedDir* ScanDirectoryOneShot(std::string_view parent_orig, bool& out_can_cach
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             auto* d = new CachedDir();
             d->exists = false;
+            d->dir_err = err;
             out_can_cache = true;
             return d;
         }
@@ -187,9 +294,9 @@ struct PhysfsVfsCache::Impl {
         if (std::strstr(norm, "\\..") || std::strstr(norm, "\\.\\") || std::strchr(norm, '~')) return false;
 
         static constexpr const char* kDenySegs[] = {
-            "logs", "save games", "shadercache", "dumps", "screenshots",
-            "map\\cache", "cache", "gfx\\fonts", "plugins",
-            "pdx_online_assets", "crashes", "pops_filestorage"
+            "logs", "save games", "shadercache", "shader_cache", "dumps", "screenshots",
+            "map\\cache", "cache", "fonts", "gfx\\fonts", "gui\\fonts", "plugins",
+            "pdx_online_assets", "crashes", "pops_filestorage", "playsets"
         };
         for (const char* seg : kDenySegs) {
             if (HasPathSeg(norm, nlen, seg)) return false;
@@ -198,10 +305,19 @@ struct PhysfsVfsCache::Impl {
             if (!seg.empty() && HasPathSeg(norm, nlen, seg.c_str())) return false;
         }
         if (std::strstr(norm, "flagfiles") || std::strstr(norm, "settings.txt") ||
-            std::strstr(norm, "dlc_load.json") || std::strstr(norm, "pdx_settings") ||
-            std::strstr(norm, "dlc_signature") || std::strstr(norm, ".fnt") ||
-            std::strstr(norm, ".log") || std::strstr(norm, ".json") ||
-            std::strstr(norm, ".sqlite")) {
+            std::strstr(norm, "dlc_load.json") || std::strstr(norm, "continue_game.json") ||
+            std::strstr(norm, "pdx_settings") || std::strstr(norm, "dlc_signature") ||
+            std::strstr(norm, "shader_cache") || std::strstr(norm, "playsets") ||
+            std::strstr(norm, ".fnt") || std::strstr(norm, ".ttf") ||
+            std::strstr(norm, ".otf") || std::strstr(norm, ".dds") ||
+            std::strstr(norm, ".cso") || std::strstr(norm, ".fxc") ||
+            std::strstr(norm, ".spv") || std::strstr(norm, ".log") ||
+            std::strstr(norm, ".json") || std::strstr(norm, ".sqlite") ||
+            std::strstr(norm, ".dxbc") || std::strstr(norm, ".cache") ||
+            std::strstr(norm, ".tmp") || std::strstr(norm, ".sav") ||
+            std::strstr(norm, ".hoi4") || std::strstr(norm, ".eu4") ||
+            std::strstr(norm, ".ck3") || std::strstr(norm, ".v3") ||
+            std::strstr(norm, ".eu5") || std::strstr(norm, ".rome")) {
             return false;
         }
         for (const auto& sub : policy.extra_deny_substrings) {
@@ -247,6 +363,108 @@ struct PhysfsVfsCache::Impl {
         return true;
     }
 
+    enum class LookupResult : uint8_t {
+        Miss   = 0,
+        Found  = 1,
+        NegHit = 2
+    };
+
+    LookupResult LookupEntry(const char* fname,
+                             const std::atomic<bool>& startup_done,
+                             std::atomic<uint32_t>& dirs_cached,
+                             CachedFileEntry& out_entry,
+                             FallbackFileTimeFn* out_fb,
+                             uint32_t& out_win_err) {
+        out_win_err = ERROR_FILE_NOT_FOUND;
+        if (!fname || startup_done.load(std::memory_order_acquire)) return LookupResult::Miss;
+
+        char norm[1024], orig[1024];
+        std::string_view parent_lower, parent_orig, base;
+
+        AcquireSRWLockShared(&lock);
+        if (startup_done.load(std::memory_order_acquire)) {
+            ReleaseSRWLockShared(&lock);
+            return LookupResult::Miss;
+        }
+        if (!NormalizeAndCheck(fname, norm, orig, parent_lower, parent_orig, base)) {
+            ReleaseSRWLockShared(&lock);
+            return LookupResult::Miss;
+        }
+
+        CachedDir* dir = nullptr;
+        auto it = dir_cache.find(parent_lower);
+        if (it != dir_cache.end()) dir = it->second;
+
+        if (!dir) {
+            const uint64_t scan_ep = inv_epoch;
+            ReleaseSRWLockShared(&lock);
+            bool can_cache = false;
+            CachedDir* scanned = ScanDirectoryOneShot(parent_orig, can_cache);
+            if (!can_cache || !scanned) return LookupResult::Miss;
+
+            AcquireSRWLockExclusive(&lock);
+            if (startup_done.load(std::memory_order_acquire) || inv_epoch != scan_ep) {
+                ReleaseSRWLockExclusive(&lock);
+                delete scanned;
+                return LookupResult::Miss;
+            }
+            auto ins = dir_cache.emplace(std::string(parent_lower), scanned);
+            if (ins.second) {
+                dir = scanned;
+                dirs_cached.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                dir = ins.first->second;
+                delete scanned;
+            }
+            LookupResult res = LookupResult::Miss;
+            if (!dir->has_case_collision) {
+                if (!dir->exists) {
+                    out_win_err = dir->dir_err;
+                    res = LookupResult::NegHit;
+                } else {
+                    auto fit = dir->entries.find(base);
+                    if (fit == dir->entries.end()) {
+                        out_win_err = ERROR_FILE_NOT_FOUND;
+                        res = LookupResult::NegHit;
+                    } else if ((fit->second.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                        out_entry = fit->second;
+                        if (out_fb) *out_fb = policy.fallback_ft_to_unix;
+                        out_win_err = ERROR_SUCCESS;
+                        res = LookupResult::Found;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&lock);
+            return res;
+        }
+
+        if (dir->has_case_collision) {
+            ReleaseSRWLockShared(&lock);
+            return LookupResult::Miss;
+        }
+        if (!dir->exists) {
+            out_win_err = dir->dir_err;
+            ReleaseSRWLockShared(&lock);
+            return LookupResult::NegHit;
+        }
+        auto fit = dir->entries.find(base);
+        if (fit == dir->entries.end()) {
+            out_win_err = ERROR_FILE_NOT_FOUND;
+            ReleaseSRWLockShared(&lock);
+            return LookupResult::NegHit;
+        }
+
+        out_entry = fit->second;
+        if (out_fb) *out_fb = policy.fallback_ft_to_unix;
+        ReleaseSRWLockShared(&lock);
+
+        if (out_entry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            return LookupResult::Miss;
+        }
+        out_win_err = ERROR_SUCCESS;
+        return LookupResult::Found;
+    }
+
     ~Impl() {
         for (auto& kv : dir_cache) {
             delete kv.second;
@@ -258,15 +476,43 @@ struct PhysfsVfsCache::Impl {
 PhysfsVfsCache::PhysfsVfsCache() : impl_(new Impl()) {}
 
 PhysfsVfsCache::~PhysfsVfsCache() {
+    PhysfsVfsCache* expected = this;
+    const bool was_attached = g_iat_vfs_cache.compare_exchange_strong(
+        expected, nullptr, std::memory_order_seq_cst, std::memory_order_acquire);
+    if (was_attached) {
+        g_iat_install_tick_ms.store(0u, std::memory_order_release);
+    }
+    if (was_attached || g_orig_get_file_attr_ex_w.load(std::memory_order_acquire) != nullptr) {
+        DrainActiveIatCalls();
+    }
     delete impl_;
     impl_ = nullptr;
 }
 
 void PhysfsVfsCache::Configure(const VfsPathPolicy& policy) {
     AcquireSRWLockExclusive(&impl_->lock);
+    for (auto& kv : impl_->dir_cache) {
+        delete kv.second;
+    }
+    impl_->dir_cache.clear();
+    dirs_cached_.store(0u, std::memory_order_relaxed);
+    ++impl_->inv_epoch;
+
     impl_->policy = policy;
-    ReleaseSRWLockExclusive(&impl_->lock);
+    impl_->policy.game_dir_lower   = NormalizeDirPrefixLower(impl_->policy.game_dir_lower);
+    impl_->policy.user_dir_lower   = NormalizeDirPrefixLower(impl_->policy.user_dir_lower);
+    impl_->policy.workshop_marker  = NormalizePathLower(impl_->policy.workshop_marker);
+    impl_->policy.user_mod_marker  = NormalizePathLower(impl_->policy.user_mod_marker);
+    impl_->policy.user_root_marker = NormalizeDirPrefixLower(impl_->policy.user_root_marker);
+    for (auto& seg : impl_->policy.extra_deny_segments) {
+        seg = NormalizePathLower(seg);
+    }
+    for (auto& sub : impl_->policy.extra_deny_substrings) {
+        sub = NormalizePathLower(sub);
+    }
+
     startup_done_.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&impl_->lock);
 }
 
 bool PhysfsVfsCache::TryStat(const char* fname,
@@ -276,94 +522,18 @@ bool PhysfsVfsCache::TryStat(const char* fname,
                              uint32_t& out_win_err) {
     out_is_neg = false;
     out_win_err = ERROR_FILE_NOT_FOUND;
-    if (!st || startup_done_.load(std::memory_order_relaxed)) return false;
+    if (!st) return false;
 
-    char norm[1024], orig[1024];
-    std::string_view parent_lower, parent_orig, base;
-    if (!impl_->NormalizeAndCheck(fname, norm, orig, parent_lower, parent_orig, base)) return false;
-
-    AcquireSRWLockShared(&impl_->lock);
-    if (startup_done_.load(std::memory_order_acquire)) {
-        ReleaseSRWLockShared(&impl_->lock);
-        return false;
-    }
-    CachedDir* dir = nullptr;
-    auto it = impl_->dir_cache.find(parent_lower);
-    if (it != impl_->dir_cache.end()) dir = it->second;
-
-    if (!dir) {
-        const uint64_t scan_ep = impl_->inv_epoch;
-        ReleaseSRWLockShared(&impl_->lock);
-        bool can_cache = false;
-        CachedDir* scanned = ScanDirectoryOneShot(parent_orig, can_cache);
-        if (!can_cache || !scanned) return false;
-
-        AcquireSRWLockExclusive(&impl_->lock);
-        if (startup_done_.load(std::memory_order_acquire) || impl_->inv_epoch != scan_ep) {
-            ReleaseSRWLockExclusive(&impl_->lock);
-            delete scanned;
-            return false;
-        }
-        auto ins = impl_->dir_cache.emplace(std::string(parent_lower), scanned);
-        if (ins.second) {
-            dir = scanned;
-            dirs_cached_.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-            dir = ins.first->second;
-            delete scanned;
-        }
-        bool answered = false;
-        if (!dir->has_case_collision) {
-            if (!dir->exists) {
-                out_ret = 0; out_is_neg = true; out_win_err = ERROR_PATH_NOT_FOUND; answered = true;
-            } else {
-                auto fit = dir->entries.find(base);
-                if (fit == dir->entries.end()) {
-                    out_ret = 0; out_is_neg = true; out_win_err = ERROR_FILE_NOT_FOUND; answered = true;
-                } else if ((fit->second.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-                    const CachedFileEntry& fe = fit->second;
-                    st->modtime    = FastFileTimeToUnix(fe.ft_write, impl_->policy.fallback_ft_to_unix);
-                    st->createtime = FastFileTimeToUnix(fe.ft_create, impl_->policy.fallback_ft_to_unix);
-                    st->accesstime = FastFileTimeToUnix(fe.ft_access, impl_->policy.fallback_ft_to_unix);
-                    st->readonly   = (fe.attrs & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
-                    if (fe.attrs & FILE_ATTRIBUTE_DIRECTORY) { st->filesize = 0; st->filetype = 1; }
-                    else if (fe.attrs & 0x1040u)             { st->filesize = fe.filesize; st->filetype = 3; }
-                    else                                     { st->filesize = fe.filesize; st->filetype = 0; }
-                    out_ret = 1;
-                    answered = true;
-                }
-            }
-        }
-        ReleaseSRWLockExclusive(&impl_->lock);
-        return answered;
-    }
-
-    if (dir->has_case_collision) {
-        ReleaseSRWLockShared(&impl_->lock);
-        return false;
-    }
-    if (!dir->exists) {
-        ReleaseSRWLockShared(&impl_->lock);
+    CachedFileEntry fe{};
+    FallbackFileTimeFn fb_ft = nullptr;
+    uint32_t win_err = ERROR_FILE_NOT_FOUND;
+    const auto res = impl_->LookupEntry(fname, startup_done_, dirs_cached_, fe, &fb_ft, win_err);
+    if (res == Impl::LookupResult::Miss) return false;
+    if (res == Impl::LookupResult::NegHit) {
         out_ret = 0;
         out_is_neg = true;
-        out_win_err = ERROR_PATH_NOT_FOUND;
+        out_win_err = win_err;
         return true;
-    }
-    auto fit = dir->entries.find(base);
-    if (fit == dir->entries.end()) {
-        ReleaseSRWLockShared(&impl_->lock);
-        out_ret = 0;
-        out_is_neg = true;
-        out_win_err = ERROR_FILE_NOT_FOUND;
-        return true;
-    }
-
-    const CachedFileEntry fe = fit->second;
-    const FallbackFileTimeFn fb_ft = impl_->policy.fallback_ft_to_unix;
-    ReleaseSRWLockShared(&impl_->lock);
-
-    if (fe.attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return false;
     }
 
     st->modtime    = FastFileTimeToUnix(fe.ft_write, fb_ft);
@@ -384,14 +554,50 @@ bool PhysfsVfsCache::TryStat(const char* fname,
     return true;
 }
 
+bool PhysfsVfsCache::TryGetFileAttributesEx(const char* fname,
+                                            void* out_win32_attr_data,
+                                            uint32_t& out_win_err) {
+    out_win_err = ERROR_FILE_NOT_FOUND;
+    if (!out_win32_attr_data) return false;
+
+    CachedFileEntry fe{};
+    uint32_t win_err = ERROR_FILE_NOT_FOUND;
+    const auto res = impl_->LookupEntry(fname, startup_done_, dirs_cached_, fe, nullptr, win_err);
+    if (res == Impl::LookupResult::Miss) return false;
+    if (res == Impl::LookupResult::NegHit) {
+        out_win_err = win_err;
+        return true;
+    }
+
+    auto* out = static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(out_win32_attr_data);
+    out->dwFileAttributes = fe.attrs;
+    out->ftCreationTime   = fe.ft_create;
+    out->ftLastAccessTime = fe.ft_access;
+    out->ftLastWriteTime  = fe.ft_write;
+    const uint64_t fsz = (fe.attrs & FILE_ATTRIBUTE_DIRECTORY)
+                             ? 0ULL
+                             : ((fe.filesize > 0) ? static_cast<uint64_t>(fe.filesize) : 0ULL);
+    out->nFileSizeHigh = static_cast<DWORD>(fsz >> 32);
+    out->nFileSizeLow  = static_cast<DWORD>(fsz & 0xFFFFFFFFULL);
+    out_win_err = ERROR_SUCCESS;
+    return true;
+}
+
 void PhysfsVfsCache::InvalidatePath(const char* fname) {
-    if (!fname || startup_done_.load(std::memory_order_relaxed)) return;
+    if (!fname || startup_done_.load(std::memory_order_acquire)) return;
     char norm[1024], orig[1024];
     std::string_view parent_lower, parent_orig, base;
-    if (!impl_->NormalizeAndCheck(fname, norm, orig, parent_lower, parent_orig, base)) return;
+
+    AcquireSRWLockShared(&impl_->lock);
+    if (startup_done_.load(std::memory_order_acquire) ||
+        !impl_->NormalizeAndCheck(fname, norm, orig, parent_lower, parent_orig, base)) {
+        ReleaseSRWLockShared(&impl_->lock);
+        return;
+    }
+    ReleaseSRWLockShared(&impl_->lock);
 
     AcquireSRWLockExclusive(&impl_->lock);
-    if (!startup_done_.load(std::memory_order_relaxed)) {
+    if (!startup_done_.load(std::memory_order_acquire)) {
         ++impl_->inv_epoch;
         auto it = impl_->dir_cache.find(parent_lower);
         if (it != impl_->dir_cache.end()) {
@@ -404,18 +610,460 @@ void PhysfsVfsCache::InvalidatePath(const char* fname) {
             delete it_self->second;
             impl_->dir_cache.erase(it_self);
         }
+        dirs_cached_.store(static_cast<uint32_t>(impl_->dir_cache.size()), std::memory_order_relaxed);
     }
+    ReleaseSRWLockExclusive(&impl_->lock);
+}
+
+void PhysfsVfsCache::InvalidateAll() {
+    AcquireSRWLockExclusive(&impl_->lock);
+    ++impl_->inv_epoch;
+    for (auto& kv : impl_->dir_cache) {
+        delete kv.second;
+    }
+    impl_->dir_cache.clear();
+    dirs_cached_.store(0u, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&impl_->lock);
 }
 
 void PhysfsVfsCache::ReclaimAfterStartup() {
     if (startup_done_.exchange(true, std::memory_order_acq_rel)) return;
     AcquireSRWLockExclusive(&impl_->lock);
+    ++impl_->inv_epoch;
     for (auto& kv : impl_->dir_cache) {
         delete kv.second;
     }
     impl_->dir_cache.clear();
+    dirs_cached_.store(0u, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&impl_->lock);
+}
+
+void PhysfsVfsCache::ReclaimNow() {
+    startup_done_.store(true, std::memory_order_release);
+    AcquireSRWLockExclusive(&impl_->lock);
+    ++impl_->inv_epoch;
+    for (auto& kv : impl_->dir_cache) {
+        delete kv.second;
+    }
+    impl_->dir_cache.clear();
+    dirs_cached_.store(0u, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&impl_->lock);
+}
+
+namespace {
+
+struct ActiveIatCallGuard {
+    ActiveIatCallGuard() noexcept {
+        g_iat_active_calls.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~ActiveIatCallGuard() noexcept {
+        g_iat_active_calls.fetch_sub(1u, std::memory_order_release);
+    }
+    ActiveIatCallGuard(const ActiveIatCallGuard&) = delete;
+    ActiveIatCallGuard& operator=(const ActiveIatCallGuard&) = delete;
+};
+
+BOOL WINAPI DetourGetFileAttributesExW(LPCWSTR lpFileName,
+                                       GET_FILEEX_INFO_LEVELS fInfoLevelId,
+                                       LPVOID lpFileInformation) {
+    {
+        ActiveIatCallGuard guard;
+        PhysfsVfsCache* cache = g_iat_vfs_cache.load(std::memory_order_acquire);
+        if (cache && !cache->IsStartupDone()) {
+            const ULONGLONG t0 = g_iat_install_tick_ms.load(std::memory_order_acquire);
+            if (t0 != 0u && (GetTickCount64() - t0) >= kStartupAutoReclaimMs) {
+                cache->ReclaimAfterStartup();
+            } else if (ContainsSaveGamesPathW(lpFileName)) {
+                cache->ReclaimAfterStartup();
+            } else if (lpFileName && lpFileInformation && fInfoLevelId == GetFileExInfoStandard) {
+                char utf8[1024]{};
+                const int n = WideCharToMultiByte(CP_UTF8, 0, lpFileName, -1, utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+                if (n > 1) {
+                    uint32_t win_err = ERROR_FILE_NOT_FOUND;
+                    if (cache->TryGetFileAttributesEx(utf8, lpFileInformation, win_err)) {
+                        if (win_err != ERROR_SUCCESS) {
+                            SetLastError(win_err);
+                            return FALSE;
+                        }
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+    const FnGetFileAttributesExW orig_fn = g_orig_get_file_attr_ex_w.load(std::memory_order_acquire);
+    return orig_fn
+               ? orig_fn(lpFileName, fInfoLevelId, lpFileInformation)
+               : FALSE;
+}
+
+struct PhysfsExportSpecEx {
+    const char* plain;
+    const char* mangled_prefix;
+    size_t      mangled_len;
+    bool        is_base;
+    bool        is_freeze;
+};
+
+static void** GetSpecSlot(PhysfsExportsEx& ex, size_t idx) noexcept {
+    switch (idx) {
+        case 0: return &ex.base.set_buffer;
+        case 1: return &ex.base.open_read;
+        case 2: return &ex.base.read_bytes;
+        case 3: return &ex.base.close_file;
+        case 4: return &ex.base.file_length;
+        case 5: return &ex.base.get_allocator;
+        case 6: return &ex.base.freeze_config;
+        case 7: return &ex.stat;
+        case 8: return &ex.exists;
+        case 9: return &ex.mount;
+        default: return nullptr;
+    }
+}
+
+static bool MatchPhysfsExportNameEx(const char* sym_name, const PhysfsExportSpecEx& spec) noexcept {
+    if (!sym_name) return false;
+    if (sym_name[0] == '?') {
+        return std::strncmp(sym_name, spec.mangled_prefix, spec.mangled_len) == 0;
+    }
+    return std::strcmp(sym_name, spec.plain) == 0;
+}
+
+static PhysfsFreezeSig ParseFreezeConfigSig(const char* sym_name) noexcept {
+    if (!sym_name || sym_name[0] != '?') return PhysfsFreezeSig::Unknown;
+    const char* suffix = std::strstr(sym_name, "@@");
+    if (!suffix) return PhysfsFreezeSig::Unknown;
+    if (std::strcmp(suffix, "@@YA_N_N@Z") == 0) return PhysfsFreezeSig::BoolBool;
+    if (std::strcmp(suffix, "@@YAX_N@Z") == 0)  return PhysfsFreezeSig::VoidBool;
+    if (std::strcmp(suffix, "@@YA_NXZ") == 0)   return PhysfsFreezeSig::BoolVoid;
+    if (std::strcmp(suffix, "@@YAXXZ") == 0)    return PhysfsFreezeSig::VoidVoid;
+    return PhysfsFreezeSig::Unknown;
+}
+
+static bool ResolvePhysfsExportsExSeh(HMODULE hMod, PhysfsExportsEx& out, bool count_ex_fields) noexcept {
+    static constexpr PhysfsExportSpecEx kSpecs[] = {
+        { "PHYSFS_setBuffer",    "?PHYSFS_setBuffer@@",    sizeof("?PHYSFS_setBuffer@@") - 1u,    true,  false },
+        { "PHYSFS_openRead",     "?PHYSFS_openRead@@",     sizeof("?PHYSFS_openRead@@") - 1u,     true,  false },
+        { "PHYSFS_readBytes",    "?PHYSFS_readBytes@@",    sizeof("?PHYSFS_readBytes@@") - 1u,    true,  false },
+        { "PHYSFS_close",        "?PHYSFS_close@@",        sizeof("?PHYSFS_close@@") - 1u,        true,  false },
+        { "PHYSFS_fileLength",   "?PHYSFS_fileLength@@",   sizeof("?PHYSFS_fileLength@@") - 1u,   true,  false },
+        { "PHYSFS_getAllocator", "?PHYSFS_getAllocator@@", sizeof("?PHYSFS_getAllocator@@") - 1u, true,  false },
+        { "PHYSFS_freezeConfig", "?PHYSFS_freezeConfig@@", sizeof("?PHYSFS_freezeConfig@@") - 1u, true,  true  },
+        { "PHYSFS_stat",         "?PHYSFS_stat@@",         sizeof("?PHYSFS_stat@@") - 1u,         false, false },
+        { "PHYSFS_exists",       "?PHYSFS_exists@@",       sizeof("?PHYSFS_exists@@") - 1u,       false, false },
+        { "PHYSFS_mount",        "?PHYSFS_mount@@",        sizeof("?PHYSFS_mount@@") - 1u,        false, false },
+    };
+    constexpr size_t kSpecCount = sizeof(kSpecs) / sizeof(kSpecs[0]);
+
+    __try {
+        const auto base = reinterpret_cast<uintptr_t>(hMod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        if (dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+            dos->e_lfanew > 0x01000000L) {
+            return false;
+        }
+
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+            return false;
+        }
+
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        const IMAGE_DATA_DIRECTORY& exp_dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (exp_dd.VirtualAddress == 0u || exp_dd.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+            exp_dd.VirtualAddress > img_sz ||
+            sizeof(IMAGE_EXPORT_DIRECTORY) > img_sz - exp_dd.VirtualAddress) {
+            return false;
+        }
+
+        const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
+        const uint32_t num_names = exp->NumberOfNames;
+        const uint32_t num_funcs = exp->NumberOfFunctions;
+        if (num_names == 0u || num_funcs == 0u ||
+            exp->AddressOfNames == 0u || exp->AddressOfNameOrdinals == 0u || exp->AddressOfFunctions == 0u) {
+            return false;
+        }
+        if (exp->AddressOfNames > img_sz ||
+            static_cast<uint64_t>(num_names) * sizeof(uint32_t) > img_sz - exp->AddressOfNames ||
+            exp->AddressOfNameOrdinals > img_sz ||
+            static_cast<uint64_t>(num_names) * sizeof(uint16_t) > img_sz - exp->AddressOfNameOrdinals ||
+            exp->AddressOfFunctions > img_sz ||
+            static_cast<uint64_t>(num_funcs) * sizeof(uint32_t) > img_sz - exp->AddressOfFunctions) {
+            return false;
+        }
+
+        const auto* names = reinterpret_cast<const uint32_t*>(base + exp->AddressOfNames);
+        const auto* ords  = reinterpret_cast<const uint16_t*>(base + exp->AddressOfNameOrdinals);
+        const auto* funcs = reinterpret_cast<const uint32_t*>(base + exp->AddressOfFunctions);
+        const uint32_t exp_start = exp_dd.VirtualAddress;
+        const uint32_t exp_end   = (exp_dd.Size <= img_sz - exp_start) ? (exp_start + exp_dd.Size) : img_sz;
+
+        uint32_t match_counts[kSpecCount]{};
+        void*    match_ptrs[kSpecCount]{};
+        PhysfsFreezeSig freeze_sig = PhysfsFreezeSig::Unknown;
+
+        for (uint32_t i = 0u; i < num_names; ++i) {
+            const uint32_t name_rva = names[i];
+            if (name_rva == 0u || name_rva + 2u >= img_sz) continue;
+            const char* sym_name = reinterpret_cast<const char*>(base + name_rva);
+            if (sym_name[0] != 'P' && !(sym_name[0] == '?' && sym_name[1] == 'P')) continue;
+
+            const uint32_t rem_bytes = img_sz - name_rva;
+            const size_t scan_cap = (rem_bytes > 512u) ? 512u : static_cast<size_t>(rem_bytes);
+            if (std::memchr(sym_name, '\0', scan_cap) == nullptr) continue;
+
+            for (size_t s = 0u; s < kSpecCount; ++s) {
+                if (!MatchPhysfsExportNameEx(sym_name, kSpecs[s])) continue;
+
+                const uint32_t cnt = ++match_counts[s];
+                if (cnt > 1u) {
+                    // Fail closed on overloaded/ambiguous ?fn@@ matches.
+                    match_ptrs[s] = nullptr;
+                    if (kSpecs[s].is_freeze) {
+                        freeze_sig = PhysfsFreezeSig::Unknown;
+                    }
+                    break;
+                }
+
+                const uint16_t ord = ords[i];
+                if (ord >= num_funcs) break;
+                const uint32_t fn_rva = funcs[ord];
+                if (fn_rva == 0u || fn_rva >= img_sz) break;
+                void* resolved = nullptr;
+                if (fn_rva >= exp_start && fn_rva < exp_end) {
+                    resolved = reinterpret_cast<void*>(GetProcAddress(hMod, sym_name));
+                } else {
+                    resolved = reinterpret_cast<void*>(base + fn_rva);
+                }
+                match_ptrs[s] = resolved;
+                if (kSpecs[s].is_freeze && resolved != nullptr) {
+                    freeze_sig = ParseFreezeConfigSig(sym_name);
+                }
+                break;
+            }
+        }
+
+        size_t resolved_cnt = 0u;
+        for (size_t s = 0u; s < kSpecCount; ++s) {
+            if (match_counts[s] == 1u && match_ptrs[s] != nullptr) {
+                if (void** slot = GetSpecSlot(out, s)) {
+                    *slot = match_ptrs[s];
+                    if (count_ex_fields || kSpecs[s].is_base) {
+                        ++resolved_cnt;
+                    }
+                }
+            }
+        }
+        out.freeze_sig = (out.base.freeze_config != nullptr) ? freeze_sig : PhysfsFreezeSig::Unknown;
+        return resolved_cnt > 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = PhysfsExportsEx{};
+        return false;
+    }
+}
+
+} // namespace
+
+bool ResolvePhysfsExports(uintptr_t host_base, PhysfsExports& out) noexcept {
+    out = PhysfsExports{};
+    HMODULE hMod = host_base ? reinterpret_cast<HMODULE>(host_base) : GetModuleHandleA(nullptr);
+    if (!hMod) return false;
+    PhysfsExportsEx ex{};
+    if (!ResolvePhysfsExportsExSeh(hMod, ex, false)) return false;
+    out = ex.base;
+    return true;
+}
+
+bool ResolvePhysfsExportsEx(uintptr_t host_base, PhysfsExportsEx& out) noexcept {
+    out = PhysfsExportsEx{};
+    HMODULE hMod = host_base ? reinterpret_cast<HMODULE>(host_base) : GetModuleHandleA(nullptr);
+    if (!hMod) return false;
+    return ResolvePhysfsExportsExSeh(hMod, out, true);
+}
+
+bool CallPhysfsFreezeConfig(const PhysfsExportsEx& ex, bool freeze, bool* out_prev) noexcept {
+    if (!ex.base.freeze_config) return false;
+    switch (ex.freeze_sig) {
+        case PhysfsFreezeSig::BoolBool: {
+            using Fn = bool(__cdecl*)(bool);
+            const bool prev = reinterpret_cast<Fn>(ex.base.freeze_config)(freeze);
+            if (out_prev) *out_prev = prev;
+            return true;
+        }
+        case PhysfsFreezeSig::VoidBool: {
+            using Fn = void(__cdecl*)(bool);
+            reinterpret_cast<Fn>(ex.base.freeze_config)(freeze);
+            return true;
+        }
+        case PhysfsFreezeSig::BoolVoid: {
+            if (!freeze) return false;
+            using Fn = bool(__cdecl*)();
+            const bool prev = reinterpret_cast<Fn>(ex.base.freeze_config)();
+            if (out_prev) *out_prev = prev;
+            return true;
+        }
+        case PhysfsFreezeSig::VoidVoid: {
+            if (!freeze) return false;
+            using Fn = void(__cdecl*)();
+            reinterpret_cast<Fn>(ex.base.freeze_config)();
+            return true;
+        }
+        case PhysfsFreezeSig::Unknown:
+        default:
+            return false;
+    }
+}
+
+bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
+                                    PhysfsVfsCache* cache,
+                                    bool pinned_permanent) {
+    if (!cache) return false;
+    if (!host_base) {
+        host_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    }
+    if (!host_base) return false;
+
+    AcquireSRWLockExclusive(&g_iat_install_lock);
+    PhysfsVfsCache* const prev_cache = g_iat_vfs_cache.exchange(cache, std::memory_order_acq_rel);
+    const ULONGLONG prev_tick = g_iat_install_tick_ms.exchange(GetTickCount64(), std::memory_order_acq_rel);
+
+    if (g_orig_get_file_attr_ex_w.load(std::memory_order_acquire) != nullptr) {
+        ReleaseSRWLockExclusive(&g_iat_install_lock);
+        return true;
+    }
+
+    const uintptr_t slot = perf_hook::ResolveIatSlotSafe(host_base, "kernel32.dll", "GetFileAttributesExW");
+    void* pre_orig = nullptr;
+    if (!slot || !perf_hook::SafeReadBytes(slot, &pre_orig, sizeof(pre_orig)) || !pre_orig ||
+        pre_orig == reinterpret_cast<void*>(&DetourGetFileAttributesExW)) {
+        g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_iat_install_lock);
+        return false;
+    }
+
+    const auto ti = eu4_compat::InspectTargetOwnership(reinterpret_cast<uintptr_t>(pre_orig), host_base);
+    const bool unsafe_target =
+        (ti.kind == eu4_compat::OwnerKind::Unreadable) ||
+        (ti.kind == eu4_compat::OwnerKind::SelfHook) ||
+        (ti.kind == eu4_compat::OwnerKind::ForeignAnonymous) ||
+        (ti.kind == eu4_compat::OwnerKind::ForeignModule && !IsTrustedSystemFileApiModule(ti.owner_mod));
+    if (unsafe_target) {
+        g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_iat_install_lock);
+        return false;
+    }
+
+    // Pre-populate original function pointer BEFORE patching the IAT slot so concurrent
+    // callers entering DetourGetFileAttributesExW never observe a nullptr window.
+    g_orig_get_file_attr_ex_w.store(reinterpret_cast<FnGetFileAttributesExW>(pre_orig), std::memory_order_release);
+
+    void* orig = pre_orig;
+    if (!perf_hook::InstallIatHook("IAT!GetFileAttributesExW",
+                                   host_base, "kernel32.dll", "GetFileAttributesExW",
+                                   reinterpret_cast<void*>(&DetourGetFileAttributesExW),
+                                   &orig, pinned_permanent)) {
+        g_orig_get_file_attr_ex_w.store(nullptr, std::memory_order_release);
+        g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_iat_install_lock);
+        return false;
+    }
+
+    if (orig && orig != reinterpret_cast<void*>(&DetourGetFileAttributesExW)) {
+        g_orig_get_file_attr_ex_w.store(reinterpret_cast<FnGetFileAttributesExW>(orig), std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_iat_install_lock);
+    return true;
+}
+
+void DetachStartupFileAttrCacheIat() noexcept {
+    g_iat_vfs_cache.store(nullptr, std::memory_order_seq_cst);
+    g_iat_install_tick_ms.store(0u, std::memory_order_release);
+    DrainActiveIatCalls();
+}
+
+namespace {
+
+using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+
+std::atomic<const PhysfsVfsCache*> g_seq_cache{nullptr};
+std::atomic<FnCreateFileW>         g_orig_create_file_w{nullptr};
+SRWLOCK                            g_seq_install_lock = SRWLOCK_INIT;
+
+HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
+                                       DWORD dwDesiredAccess,
+                                       DWORD dwShareMode,
+                                       LPSECURITY_ATTRIBUTES lpSecurityAttributes,
+                                       DWORD dwCreationDisposition,
+                                       DWORD dwFlagsAndAttributes,
+                                       HANDLE hTemplateFile) {
+    const PhysfsVfsCache* cache = g_seq_cache.load(std::memory_order_relaxed);
+    if (cache && !cache->IsStartupDone()) {
+        if (dwDesiredAccess == GENERIC_READ &&
+            dwCreationDisposition == OPEN_EXISTING &&
+            (dwFlagsAndAttributes & (FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED |
+                                     FILE_FLAG_NO_BUFFERING | FILE_FLAG_BACKUP_SEMANTICS)) == 0u) {
+            dwFlagsAndAttributes |= FILE_FLAG_SEQUENTIAL_SCAN;
+        }
+    }
+    const FnCreateFileW orig = g_orig_create_file_w.load(std::memory_order_acquire);
+    return orig ? orig(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                       dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+                : INVALID_HANDLE_VALUE;
+}
+
+} // namespace
+
+bool InstallStartupSeqReadHintIat(uintptr_t host_base,
+                                  const PhysfsVfsCache* cache,
+                                  bool pinned_permanent) {
+    if (!cache) return false;
+    if (!host_base) {
+        host_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    }
+    if (!host_base) return false;
+
+    AcquireSRWLockExclusive(&g_seq_install_lock);
+    const PhysfsVfsCache* prev_cache = g_seq_cache.exchange(cache, std::memory_order_acq_rel);
+    if (g_orig_create_file_w.load(std::memory_order_acquire) != nullptr) {
+        ReleaseSRWLockExclusive(&g_seq_install_lock);
+        return true;
+    }
+
+    const uintptr_t slot = perf_hook::ResolveIatSlotSafe(host_base, "kernel32.dll", "CreateFileW");
+    void* pre_orig = nullptr;
+    if (!slot || !perf_hook::SafeReadBytes(slot, &pre_orig, sizeof(pre_orig)) || !pre_orig ||
+        pre_orig == reinterpret_cast<void*>(&DetourCreateFileWSeqHint)) {
+        g_seq_cache.store(prev_cache, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_seq_install_lock);
+        return false;
+    }
+
+    g_orig_create_file_w.store(reinterpret_cast<FnCreateFileW>(pre_orig), std::memory_order_release);
+    void* orig = pre_orig;
+    if (!perf_hook::InstallIatHook("IAT!CreateFileW(SeqHint)",
+                                   host_base, "kernel32.dll", "CreateFileW",
+                                   reinterpret_cast<void*>(&DetourCreateFileWSeqHint),
+                                   &orig, pinned_permanent)) {
+        g_orig_create_file_w.store(nullptr, std::memory_order_release);
+        g_seq_cache.store(prev_cache, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_seq_install_lock);
+        return false;
+    }
+    if (orig && orig != reinterpret_cast<void*>(&DetourCreateFileWSeqHint)) {
+        g_orig_create_file_w.store(reinterpret_cast<FnCreateFileW>(orig), std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_seq_install_lock);
+    return true;
+}
+
+void DetachStartupSeqReadHintIat() noexcept {
+    g_seq_cache.store(nullptr, std::memory_order_seq_cst);
 }
 
 }

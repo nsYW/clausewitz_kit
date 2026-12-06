@@ -2,6 +2,7 @@
 #include "umbra_map.h"
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 namespace ckit::meta {
 
@@ -14,6 +15,12 @@ struct PrehashedMetaArg {
     const char* val_ptr;
     size_t      val_cstr_len;
 };
+
+inline size_t BoundedCstrLen(const char* s, size_t max_len) noexcept {
+    if (!s || max_len == 0u) return 0u;
+    const void* nul = std::memchr(s, '\0', max_len);
+    return nul ? static_cast<size_t>(static_cast<const char*>(nul) - s) : max_len;
+}
 
 }
 
@@ -40,9 +47,16 @@ bool ExpandMetaConditionals(const MetaCondEntry* entries,
         est_len += entries[i].replacement.size;
     }
 
-    PrehashedMetaArg pargs[64];
-    const bool use_prehash = (arg_cnt > 0 && arg_cnt <= 64);
-    if (use_prehash) {
+    PrehashedMetaArg stack_pargs[64];
+    std::vector<PrehashedMetaArg> heap_pargs;
+    PrehashedMetaArg* pargs = nullptr;
+    if (arg_cnt > 0) {
+        if (arg_cnt <= 64) {
+            pargs = stack_pargs;
+        } else {
+            heap_pargs.resize(static_cast<size_t>(arg_cnt));
+            pargs = heap_pargs.data();
+        }
         for (int32_t j = 0; j < arg_cnt; ++j) {
             const char* np = args[j].name.c_str();
             const size_t nl = args[j].name.size;
@@ -63,20 +77,13 @@ bool ExpandMetaConditionals(const MetaCondEntry* entries,
         if (s > pos) out_buf.append(src + pos, s - pos);
 
         bool found = false;
-        const char* kptr = en.key.c_str();
-        const size_t klen = en.key.size;
-        if (use_prehash) {
+        if (arg_cnt > 0) {
+            const char* kptr = en.key.c_str();
+            const size_t klen = en.key.size;
             const uint64_t kh = eng::algo::HashStringView64(std::string_view(kptr, klen));
             for (int32_t j = 0; j < arg_cnt; ++j) {
                 if (pargs[j].hash == kh && pargs[j].name_len == klen &&
                     std::memcmp(pargs[j].name_ptr, kptr, klen) == 0) {
-                    found = true;
-                    break;
-                }
-            }
-        } else {
-            for (int32_t j = 0; j < arg_cnt; ++j) {
-                if (args[j].name.size == klen && std::memcmp(args[j].name.c_str(), kptr, klen) == 0) {
                     found = true;
                     break;
                 }
@@ -117,18 +124,26 @@ bool ExpandMetaParams(const MetaParamEntry* entries,
         prev_end = e;
     }
 
-    PrehashedMetaArg pargs[64];
-    const bool use_prehash = (arg_cnt > 0 && arg_cnt <= 64);
-    if (use_prehash) {
+    PrehashedMetaArg stack_pargs[64];
+    std::vector<PrehashedMetaArg> heap_pargs;
+    PrehashedMetaArg* pargs = nullptr;
+    if (arg_cnt > 0) {
+        if (arg_cnt <= 64) {
+            pargs = stack_pargs;
+        } else {
+            heap_pargs.resize(static_cast<size_t>(arg_cnt));
+            pargs = heap_pargs.data();
+        }
         for (int32_t j = 0; j < arg_cnt; ++j) {
             const char* np = args[j].name.c_str();
             const size_t nl = args[j].name.size;
             const char* vp = args[j].value.c_str();
+            const size_t vl = args[j].value.size;
             pargs[j].name_ptr     = np;
             pargs[j].name_len     = nl;
             pargs[j].hash         = eng::algo::HashStringView64(std::string_view(np, nl));
             pargs[j].val_ptr      = vp;
-            pargs[j].val_cstr_len = std::strlen(vp);
+            pargs[j].val_cstr_len = BoundedCstrLen(vp, vl);
         }
     }
 
@@ -142,23 +157,14 @@ bool ExpandMetaParams(const MetaParamEntry* entries,
         const size_t e = static_cast<size_t>(en.end);
         if (s > pos) out_buf.append(src + pos, s - pos);
 
-        const char* kptr = en.name.c_str();
-        const size_t klen = en.name.size;
-        if (use_prehash) {
+        if (arg_cnt > 0) {
+            const char* kptr = en.name.c_str();
+            const size_t klen = en.name.size;
             const uint64_t kh = eng::algo::HashStringView64(std::string_view(kptr, klen));
             for (int32_t j = 0; j < arg_cnt; ++j) {
                 if (pargs[j].hash == kh && pargs[j].name_len == klen &&
                     std::memcmp(pargs[j].name_ptr, kptr, klen) == 0) {
                     if (pargs[j].val_cstr_len > 0) out_buf.append(pargs[j].val_ptr, pargs[j].val_cstr_len);
-                    break;
-                }
-            }
-        } else {
-            for (int32_t j = 0; j < arg_cnt; ++j) {
-                if (args[j].name.size == klen && std::memcmp(args[j].name.c_str(), kptr, klen) == 0) {
-                    const char* vptr = args[j].value.c_str();
-                    const size_t vlen = std::strlen(vptr);
-                    if (vlen > 0) out_buf.append(vptr, vlen);
                     break;
                 }
             }

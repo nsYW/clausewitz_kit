@@ -50,7 +50,7 @@ bool NeedsJccErratumPad() {
         uint32_t eax = static_cast<uint32_t>(regs[0]);
         uint32_t fam = (eax >> 8) & 0xFu;
         uint32_t mod = ((eax >> 4) & 0xFu) | (((eax >> 16) & 0xFu) << 4);
-        if (fam == 6u && (mod == 0x4Eu || mod == 0x5Eu || mod == 0x8Eu ||
+        if (fam == 6u && (mod == 0x4Eu || mod == 0x55u || mod == 0x5Eu || mod == 0x8Eu ||
                           mod == 0x9Eu || mod == 0xA5u || mod == 0xA6u)) {
             needs = true;
         }
@@ -72,16 +72,20 @@ struct JitSlab {
     RUNTIME_FUNCTION* rf_arr    = nullptr;
     DWORD            rf_cnt     = 0;
     DWORD            rf_max     = 0;
-    uint32_t         unwind_block_rva = 0;
-    uint32_t         unwind_trig_rva  = 0;
+    uint32_t         unwind_block_rva   = 0;
+    uint32_t         unwind_trig_rva    = 0;
+    uint32_t         unwind_leaf_rva    = 0;
+    uint32_t         unwind_formula_rva = 0;
 };
 
-using FnRtlAddGrowableFunctionTable  = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
-using FnRtlGrowFunctionTable         = VOID(NTAPI*)(PVOID, DWORD);
+using FnRtlAddGrowableFunctionTable    = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
+using FnRtlGrowFunctionTable           = VOID(NTAPI*)(PVOID, DWORD);
+using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID);
 
-FnRtlAddGrowableFunctionTable g_fn_rtl_add_gft  = nullptr;
-FnRtlGrowFunctionTable        g_fn_rtl_grow_gft = nullptr;
-bool                          g_rtl_gft_probed  = false;
+FnRtlAddGrowableFunctionTable    g_fn_rtl_add_gft  = nullptr;
+FnRtlGrowFunctionTable           g_fn_rtl_grow_gft = nullptr;
+FnRtlDeleteGrowableFunctionTable g_fn_rtl_del_gft  = nullptr;
+bool                             g_rtl_gft_probed  = false;
 
 void EnsureRtlGrowableTableProbedLocked() noexcept {
     if (g_rtl_gft_probed) return;
@@ -90,6 +94,7 @@ void EnsureRtlGrowableTableProbedLocked() noexcept {
     if (hNt) {
         g_fn_rtl_add_gft  = reinterpret_cast<FnRtlAddGrowableFunctionTable>(GetProcAddress(hNt, "RtlAddGrowableFunctionTable"));
         g_fn_rtl_grow_gft = reinterpret_cast<FnRtlGrowFunctionTable>(GetProcAddress(hNt, "RtlGrowFunctionTable"));
+        g_fn_rtl_del_gft  = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(GetProcAddress(hNt, "RtlDeleteGrowableFunctionTable"));
     }
 }
 
@@ -120,6 +125,28 @@ struct UnwindInfoTrig {
     uint16_t codes[4];
 };
 
+struct UnwindInfoLeaf {
+    uint8_t ver_flags;
+    uint8_t prolog_sz;
+    uint8_t code_cnt;
+    uint8_t frame_reg;
+};
+
+struct UnwindInfoFormula {
+    uint8_t  ver_flags;
+    uint8_t  prolog_sz;
+    uint8_t  code_cnt;
+    uint8_t  frame_reg;
+    uint16_t codes[6];
+};
+
+enum class UnwindKind : uint8_t {
+    Block   = 0,
+    Trig    = 1,
+    Leaf    = 2,
+    Formula = 3
+};
+
 static inline uint16_t MakeUnwindCode(uint8_t prolog_off, uint8_t op, uint8_t info) {
     return static_cast<uint16_t>(prolog_off) | (static_cast<uint16_t>(op & 0x0F) << 8) | (static_cast<uint16_t>(info & 0x0F) << 12);
 }
@@ -138,41 +165,63 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes) {
     slab->rw_base = reg.rw_base;
     slab->rx_base = reg.rx_base;
     slab->wx_dual = reg.wx_dual;
-    if (reg.wx_dual) {
-        g_wx_dual_active.store(true, std::memory_order_release);
-    }
 
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in EmitPrologue()
     UnwindInfoBlock uib{};
     uib.ver_flags = 1;
-    uib.prolog_sz = 16;
+    uib.prolog_sz = 20;
     uib.code_cnt  = 9;
     uib.frame_reg = 0;
-    uib.codes[0] = MakeUnwindCode(16, 2 , (0x38 / 8) - 1);
-    uib.codes[1] = MakeUnwindCode(12, 0 , 15);
-    uib.codes[2] = MakeUnwindCode(10, 0, 14);
-    uib.codes[3] = MakeUnwindCode(8,  0, 13);
-    uib.codes[4] = MakeUnwindCode(6,  0, 12);
-    uib.codes[5] = MakeUnwindCode(4,  0, 7);
-    uib.codes[6] = MakeUnwindCode(3,  0, 6);
-    uib.codes[7] = MakeUnwindCode(2,  0, 5);
-    uib.codes[8] = MakeUnwindCode(1,  0, 3);
+    uib.codes[0] = MakeUnwindCode(20, 2, (0x38 / 8) - 1);
+    uib.codes[1] = MakeUnwindCode(16, 0, 15);
+    uib.codes[2] = MakeUnwindCode(14, 0, 14);
+    uib.codes[3] = MakeUnwindCode(12, 0, 13);
+    uib.codes[4] = MakeUnwindCode(10, 0, 12);
+    uib.codes[5] = MakeUnwindCode(8,  0, 7);
+    uib.codes[6] = MakeUnwindCode(7,  0, 6);
+    uib.codes[7] = MakeUnwindCode(6,  0, 5);
+    uib.codes[8] = MakeUnwindCode(5,  0, 3);
     uib.codes[9] = 0;
 
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileTriggerToX64()
     UnwindInfoTrig uit{};
     uit.ver_flags = 1;
-    uit.prolog_sz = 9;
+    uit.prolog_sz = 13;
     uit.code_cnt  = 4;
     uit.frame_reg = 0;
-    uit.codes[0] = MakeUnwindCode(9, 2 , (0x20 / 8) - 1);
-    uit.codes[1] = MakeUnwindCode(5, 0, 14);
-    uit.codes[2] = MakeUnwindCode(3, 0, 13);
-    uit.codes[3] = MakeUnwindCode(1, 0, 3);
+    uit.codes[0] = MakeUnwindCode(13, 2, (0x20 / 8) - 1);
+    uit.codes[1] = MakeUnwindCode(9,  0, 14);
+    uit.codes[2] = MakeUnwindCode(7,  0, 13);
+    uit.codes[3] = MakeUnwindCode(5,  0, 3);
+
+    UnwindInfoLeaf uil{};
+    uil.ver_flags = 1;
+    uil.prolog_sz = 0;
+    uil.code_cnt  = 0;
+    uil.frame_reg = 0;
+
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileHoi4FormulaToX64()
+    UnwindInfoFormula uif{};
+    uif.ver_flags = 1;
+    uif.prolog_sz = 14;
+    uif.code_cnt  = 6;
+    uif.frame_reg = 0;
+    uif.codes[0] = MakeUnwindCode(14, 2, (0x50 / 8) - 1);
+    uif.codes[1] = MakeUnwindCode(10, 0, 12);
+    uif.codes[2] = MakeUnwindCode(8,  0, 7);
+    uif.codes[3] = MakeUnwindCode(7,  0, 6);
+    uif.codes[4] = MakeUnwindCode(6,  0, 5);
+    uif.codes[5] = MakeUnwindCode(5,  0, 3);
 
     slab->unwind_block_rva = 0;
     memcpy(slab->rw_base + 0, &uib, sizeof(uib));
     slab->unwind_trig_rva = 32;
     memcpy(slab->rw_base + 32, &uit, sizeof(uit));
-    slab->used = 64;
+    slab->unwind_leaf_rva = 48;
+    memcpy(slab->rw_base + 48, &uil, sizeof(uil));
+    slab->unwind_formula_rva = 64;
+    memcpy(slab->rw_base + 64, &uif, sizeof(uif));
+    slab->used = 96;
 
     eu4_compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
 
@@ -190,10 +239,18 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes) {
     }
 
     g_all_slabs.push_back(slab);
+    bool all_wx_dual = !g_all_slabs.empty();
+    for (const JitSlab* s : g_all_slabs) {
+        if (!s->wx_dual) {
+            all_wx_dual = false;
+            break;
+        }
+    }
+    g_wx_dual_active.store(all_wx_dual, std::memory_order_release);
     return slab;
 }
 
-void* CommitJitCode(const uint8_t* code_bytes, size_t len, bool is_trig) {
+void* CommitJitCode(const uint8_t* code_bytes, size_t len, UnwindKind uw_kind) {
     AcquireSRWLockExclusive(&g_code_lock);
     size_t aligned = g_cur_slab ? ((g_cur_slab->used + 31) & ~size_t(31)) : 0;
     if (!g_cur_slab || aligned + len > g_cur_slab->cap ||
@@ -216,12 +273,32 @@ void* CommitJitCode(const uint8_t* code_bytes, size_t len, bool is_trig) {
         RUNTIME_FUNCTION& rf = g_cur_slab->rf_arr[g_cur_slab->rf_cnt++];
         rf.BeginAddress = static_cast<DWORD>(aligned);
         rf.EndAddress   = static_cast<DWORD>(aligned + len);
-        rf.UnwindData   = is_trig ? g_cur_slab->unwind_trig_rva : g_cur_slab->unwind_block_rva;
+        if (uw_kind == UnwindKind::Trig) rf.UnwindData = g_cur_slab->unwind_trig_rva;
+        else if (uw_kind == UnwindKind::Leaf) rf.UnwindData = g_cur_slab->unwind_leaf_rva;
+        else if (uw_kind == UnwindKind::Formula) rf.UnwindData = g_cur_slab->unwind_formula_rva;
+        else rf.UnwindData = g_cur_slab->unwind_block_rva;
         if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
     }
 
     ReleaseSRWLockExclusive(&g_code_lock);
     return rx_dst;
+}
+
+int64_t __fastcall FixedMulScaleSatI64Fallback(int64_t a, int64_t b, int64_t scale) noexcept {
+    if (scale <= 0LL || a == 0LL || b == 0LL) return 0LL;
+    if (scale == 100000LL) return eng::fixed::Fixed1e5::Mul(a, b);
+    if (scale == 1000LL)   return eng::fixed::Fixed1e3I64::Mul(a, b);
+    const bool neg = (a < 0LL) != (b < 0LL);
+    const uint64_t q = eng::fixed::detail::MulDivU64Sat(
+        eng::fixed::detail::AbsToU64(a),
+        eng::fixed::detail::AbsToU64(b),
+        static_cast<uint64_t>(scale));
+    if (!neg) {
+        constexpr uint64_t kMaxPos = 0x7FFFFFFFFFFFFFFFULL;
+        return (q >= kMaxPos) ? static_cast<int64_t>(kMaxPos) : static_cast<int64_t>(q);
+    }
+    constexpr uint64_t kMaxNeg = 0x8000000000000000ULL;
+    return (q >= kMaxNeg) ? static_cast<int64_t>(kMaxNeg) : static_cast<int64_t>(0ULL - q);
 }
 
 inline eng::fixed::SignedDivMagic ComputeSignedMagicPos(uint64_t d) {
@@ -239,6 +316,7 @@ struct X64Asm {
     bool    has_cold_oom_ret = false;
     size_t  cold_oom_ret_off = 0;
     bool    pad_jcc_erratum  = NeedsJccErratumPad();
+    bool    overflowed       = false;
 
     // Pending single-writer bitmap coalescing inside a basic block
     int32_t  dirty_ci = -1;
@@ -322,10 +400,14 @@ struct X64Asm {
     size_t ColdJmp8() { CB(0xEB, 0); return cold.size() - 1; }
     void ColdPatch8(size_t disp_off) {
         intptr_t diff = static_cast<intptr_t>(cold.size()) - static_cast<intptr_t>(disp_off + 1);
+        if (diff < -128 || diff > 127) {
+            overflowed = true;
+            return;
+        }
         cold[disp_off] = static_cast<uint8_t>(static_cast<int8_t>(diff));
     }
 
-    // Intel JCC Erratum (Skylake/CoffeeLake/CometLake) 32-byte boundary mitigation:
+    // Intel JCC Erratum (Skylake/Skylake-X/CoffeeLake/CometLake) 32-byte boundary mitigation:
     // ensure a jump instruction of `insn_len` bytes never ends on or crosses a 32-byte boundary!
     void GuardJccBoundary(size_t insn_len) {
         if (!pad_jcc_erratum) return;
@@ -344,6 +426,10 @@ struct X64Asm {
     size_t EmitJmp8() { GuardJccBoundary(2); B(0xEB, 0); return code.size() - 1; }
     void Patch8(size_t disp_off) {
         intptr_t diff = static_cast<intptr_t>(code.size()) - static_cast<intptr_t>(disp_off + 1);
+        if (diff < -128 || diff > 127) {
+            overflowed = true;
+            return;
+        }
         code[disp_off] = static_cast<uint8_t>(static_cast<int8_t>(diff));
     }
 
@@ -374,6 +460,7 @@ struct X64Asm {
     }
 
     void EmitPrologue() {
+        B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (Intel CET IBT landing pad)
         B(0x53);
         B(0x55);
         B(0x56);
@@ -631,6 +718,42 @@ struct X64Asm {
         }
     }
 
+    // Additive 64-bit scaled fixed-point multiply helper (e.g. Jomini 1e5 = 100000).
+    // Inputs: rax = int64_t a, r9 = int64_t b (preserves rcx/rdx until after IMUL overflow check).
+    // Output: rax = trunc((a * b) / scale); on 64-bit product overflow, jumps to cold_ov_target if provided.
+    bool EmitFixedMulScale(int64_t scale, bool has_cold_ov = false, size_t cold_ov_target = 0) {
+        if (scale <= 0LL) return false;
+        B(0x49, 0x0F, 0xAF, 0xC1); // imul rax, r9
+        if (has_cold_ov) {
+            EmitHotJccToCold(0x80, cold_ov_target); // jo cold_ov_target
+        }
+        if (scale == 1LL) return true;
+        const uint64_t uscale = static_cast<uint64_t>(scale);
+        if ((uscale & (uscale - 1ULL)) == 0ULL) {
+            unsigned long k = 0;
+            _BitScanForward64(&k, uscale);
+            B(0x48, 0x99);                                   // cqo
+            B(0x48, 0xC1, 0xEA, static_cast<uint8_t>(64 - k)); // shr rdx, 64 - k
+            B(0x48, 0x01, 0xD0);                             // add rax, rdx
+            B(0x48, 0xC1, 0xF8, static_cast<uint8_t>(k));    // sar rax, k
+            return true;
+        }
+        const auto gm = ComputeSignedMagicPos(uscale);
+        if (gm.magic == 0ULL) return false;
+        B(0x49, 0x89, 0xC0);                // mov r8, rax
+        B(0x48, 0xB9); U64(gm.magic);       // mov rcx, gm.magic
+        B(0x48, 0xF7, 0xE9);                // imul rcx (rdx:rax = rax * rcx)
+        if (gm.add_num) {
+            B(0x4C, 0x01, 0xC2);            // add rdx, r8
+        }
+        if (gm.shift > 0u) {
+            B(0x48, 0xC1, 0xFA, gm.shift);  // sar rdx, gm.shift
+        }
+        B(0x49, 0xC1, 0xE8, 0x3F);          // shr r8, 63
+        B(0x4A, 0x8D, 0x04, 0x02);          // lea rax, [rdx + r8]
+        return true;
+    }
+
     void EmitFixedMul() {
         constexpr auto kGm1000 = eng::fixed::ComputeSignedDivMagic64(1000ULL);
         B(0x89, 0xC6);
@@ -834,12 +957,21 @@ void OptimizeBlockMiniSsa(const MicroOp* in_ops, uint32_t count, const std::vect
         return nullptr;
     };
     auto set_known = [&](uint16_t id, int32_t val, uint32_t ip) {
-        if (auto* p = find_known(id)) {
-            p->val = val;
-            p->def_ip = ip;
-            return;
+        KnownVar* free_slot = nullptr;
+        for (uint32_t i = 0; i < kv_cnt; ++i) {
+            if (kv[i].valid) {
+                if (kv[i].id == id) {
+                    kv[i].val = val;
+                    kv[i].def_ip = ip;
+                    return;
+                }
+            } else if (!free_slot) {
+                free_slot = &kv[i];
+            }
         }
-        if (kv_cnt < 16) {
+        if (free_slot) {
+            *free_slot = {id, val, ip, true};
+        } else if (kv_cnt < 16u) {
             kv[kv_cnt++] = {id, val, ip, true};
         }
     };
@@ -1246,6 +1378,8 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count, bool direct_nat
     a.EmitEpilogue();
     a.FinalizeColdSplit();
 
+    if (a.overflowed) return nullptr;
+
     for (const auto& fx : a.fixups) {
         if (fx.target_ip > count) return nullptr;
         intptr_t diff = static_cast<intptr_t>(op_offsets[fx.target_ip]) - static_cast<intptr_t>(fx.disp32_off + 4);
@@ -1253,7 +1387,7 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count, bool direct_nat
         memcpy(a.code.data() + fx.disp32_off, &rel, 4);
     }
 
-    void* mem = CommitJitCode(a.code.data(), a.code.size(), false);
+    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Block);
     if (!mem) return nullptr;
 
     g_jit_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -1275,6 +1409,7 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
     a.code.reserve(count * 24 + 48);
     std::vector<size_t> op_offsets(count + 2, 0);
 
+    a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (Intel CET IBT landing pad)
     a.B(0x53);
     a.B(0x41, 0x55);
     a.B(0x41, 0x56);
@@ -1398,6 +1533,7 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
     a.B(0x31, 0xC0);
 
     a.Patch8(jmp_epi);
+    if (a.overflowed) return nullptr;
     a.B(0x48, 0x83, 0xC4, 0x20);
     a.B(0x41, 0x5E);
     a.B(0x41, 0x5D);
@@ -1411,7 +1547,7 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
         memcpy(a.code.data() + fx.disp32_off, &rel, 4);
     }
 
-    void* mem = CommitJitCode(a.code.data(), a.code.size(), true);
+    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Trig);
     if (!mem) return nullptr;
 
     g_jit_trig_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -1419,10 +1555,349 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
     return reinterpret_cast<JitTrigFn>(mem);
 }
 
+JitFixedMulI64Fn CompileFixedMulScaleI64(int64_t scale) {
+    if (scale <= 0LL) return nullptr;
+    X64Asm a;
+    a.code.reserve(128);
+    a.cold.reserve(64);
+
+    // Cold overflow path: rcx=a, rdx=b intact; tail-call FixedMulScaleSatI64Fallback(a, b, scale)
+    const size_t cold_ov = a.cold.size();
+    a.CB(0x49, 0xB8); // mov r8, scale
+    const uint64_t scale_u = static_cast<uint64_t>(scale);
+    a.CI32(static_cast<int32_t>(scale_u & 0xFFFFFFFFULL));
+    a.CI32(static_cast<int32_t>(scale_u >> 32));
+    a.CB(0x48, 0xB8); // mov rax, &FixedMulScaleSatI64Fallback
+    const uint64_t fb_addr = reinterpret_cast<uint64_t>(&FixedMulScaleSatI64Fallback);
+    a.CI32(static_cast<int32_t>(fb_addr & 0xFFFFFFFFULL));
+    a.CI32(static_cast<int32_t>(fb_addr >> 32));
+    a.CB(0xFF, 0xE0); // jmp rax
+
+    // Hot leaf function:
+    a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
+    a.B(0x48, 0x89, 0xC8);       // mov rax, rcx
+    a.B(0x49, 0x89, 0xD1);       // mov r9, rdx
+    if (!a.EmitFixedMulScale(scale, true, cold_ov)) return nullptr;
+    a.B(0xC3);                   // ret
+    a.FinalizeColdSplit();
+    if (a.overflowed) return nullptr;
+
+    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
+    if (!mem) return nullptr;
+
+    g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+    return reinterpret_cast<JitFixedMulI64Fn>(mem);
+}
+
+JitHoi4FormulaFn CompileHoi4FormulaToX64(const Hoi4FormulaDesc& desc) {
+    if (desc.node_count > 128u) return nullptr;
+    if (desc.node_count > 0u && !desc.nodes) return nullptr;
+
+    X64Asm a;
+    a.code.reserve(64u + static_cast<size_t>(desc.node_count) * 96u);
+
+    // Zero-node constant leaf: *out_val = base_val; return out_val;
+    if (desc.node_count == 0u) {
+        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
+        a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(desc.base_val)); // mov rax, base_val
+        a.B(0x48, 0x89, 0x02);       // mov [rdx], rax
+        a.B(0x48, 0x89, 0xD0);       // mov rax, rdx
+        a.B(0xC3);                   // ret
+        void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
+        if (!mem) return nullptr;
+        g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+        g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+        return reinterpret_cast<JitHoi4FormulaFn>(mem);
+    }
+
+    bool need_magic_div = false;
+    bool need_eval_sv   = false;
+    for (uint32_t i = 0; i < desc.node_count; ++i) {
+        const auto& n = desc.nodes[i];
+        if (!n.mul_is_const) {
+            need_eval_sv   = true;
+            need_magic_div = true;
+        } else if (n.mul_const != 100000LL && n.mul_const != 0LL) {
+            need_magic_div = true;
+        }
+        if (!n.add_is_const) {
+            need_eval_sv = true;
+        }
+    }
+    if (need_eval_sv && desc.eval_sv_fn == 0u) return nullptr;
+
+    // Prologue matching UnwindInfoFormula (14 bytes total, 16-byte stack aligned):
+    a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (4)
+    a.B(0x53);                   // push rbx (5)
+    a.B(0x55);                   // push rbp (6)
+    a.B(0x56);                   // push rsi (7)
+    a.B(0x57);                   // push rdi (8)
+    a.B(0x41, 0x54);             // push r12 (10)
+    a.B(0x48, 0x83, 0xEC, 0x50); // sub rsp, 0x50 (14)
+
+    a.B(0x48, 0x89, 0xD7);       // mov rdi, rdx (out_val)
+    a.B(0x4C, 0x89, 0xC5);       // mov rbp, r8  (scope_ctx)
+    a.B(0x49, 0xBC); a.U64(static_cast<uint64_t>(desc.base_val)); // mov r12, base_val
+    if (need_magic_div) {
+        a.B(0x48, 0xBB); a.U64(0x29F16B11C6D1E109ULL); // mov rbx, signed /100000 magic
+    }
+    if (need_eval_sv) {
+        a.B(0x48, 0xBE); a.U64(desc.eval_sv_fn);       // mov rsi, eval_sv_fn
+    }
+
+    if (desc.scope_guard_ctor != 0u) {
+        a.B(0x48, 0x8D, 0x4C, 0x24, 0x30); // lea rcx, [rsp+0x30]
+        a.B(0x48, 0x89, 0xEA);             // mov rdx, rbp
+        a.B(0x45, 0x31, 0xC0);             // xor r8d, r8d
+        a.B(0x48, 0xB8); a.U64(desc.scope_guard_ctor);
+        a.B(0xFF, 0xD0);                   // call rax
+    }
+
+    std::vector<size_t> early_exit_disp32s;
+    early_exit_disp32s.reserve(desc.node_count);
+
+    auto emit_div_100k_rcx_to_r12 = [&]() {
+        a.B(0x48, 0x89, 0xD8);       // mov rax, rbx
+        a.B(0x48, 0xF7, 0xE9);       // imul rcx
+        a.B(0x48, 0xC1, 0xFA, 0x0E); // sar rdx, 14
+        a.B(0x48, 0x89, 0xD0);       // mov rax, rdx
+        a.B(0x48, 0xC1, 0xE8, 0x3F); // shr rax, 63
+        a.B(0x4C, 0x8D, 0x24, 0x02); // lea r12, [rdx + rax]
+    };
+
+    for (uint32_t i = 0; i < desc.node_count; ++i) {
+        const auto& n = desc.nodes[i];
+        size_t skip_disp32 = 0;
+        bool has_skip = false;
+
+        if (n.trigger_fn != 0u) {
+            a.B(0x48, 0xB9); a.U64(n.node_ptr);   // mov rcx, node_ptr
+            a.B(0x48, 0x89, 0xEA);                // mov rdx, rbp
+            a.B(0x48, 0xB8); a.U64(n.trigger_fn); // mov rax, trigger_fn
+            a.B(0xFF, 0xD0);                      // call rax
+            a.B(0x84, 0xC0);                      // test al, al
+            a.B(0x0F, 0x84);                      // jz rel32 skip_node
+            skip_disp32 = a.code.size();
+            a.I32(0);
+            has_skip = true;
+        }
+
+        // Multiply step: acc = (mul * acc) / 100000
+        if (n.mul_is_const) {
+            if (n.mul_const == 0LL) {
+                a.B(0x45, 0x31, 0xE4); // xor r12d, r12d
+            } else if (n.mul_const != 100000LL) {
+                a.B(0x48, 0xB9); a.U64(static_cast<uint64_t>(n.mul_const)); // mov rcx, mul_const
+                a.B(0x49, 0x0F, 0xAF, 0xCC);                                // imul rcx, r12
+                emit_div_100k_rcx_to_r12();
+            }
+        } else {
+            a.B(0x48, 0xB9); a.U64(n.mul_sv_ptr);        // mov rcx, mul_sv_ptr
+            a.B(0x48, 0x8D, 0x54, 0x24, 0x28);           // lea rdx, [rsp+0x28]
+            a.B(0x49, 0x89, 0xE8);                       // mov r8, rbp
+            a.B(0x45, 0x31, 0xC9);                       // xor r9d, r9d
+            a.B(0xC6, 0x44, 0x24, 0x20, 0x00);           // mov byte ptr [rsp+0x20], 0
+            a.B(0xFF, 0xD6);                             // call rsi
+            a.B(0x48, 0x8B, 0x4C, 0x24, 0x28);           // mov rcx, [rsp+0x28]
+            a.B(0x49, 0x0F, 0xAF, 0xCC);                 // imul rcx, r12
+            emit_div_100k_rcx_to_r12();
+        }
+
+        // Add step: acc += add; if (acc == 0) break;
+        const bool is_last = (i + 1u == desc.node_count);
+        if (n.add_is_const) {
+            if (n.add_const == 0LL) {
+                if (!is_last) {
+                    a.B(0x4D, 0x85, 0xE4); // test r12, r12
+                }
+            } else if (n.add_const >= -2147483648LL && n.add_const <= 2147483647LL) {
+                a.B(0x49, 0x81, 0xC4); a.I32(static_cast<int32_t>(n.add_const)); // add r12, imm32
+            } else {
+                a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(n.add_const));      // mov rax, imm64
+                a.B(0x49, 0x01, 0xC4);                                           // add r12, rax
+            }
+        } else {
+            a.B(0x48, 0xB9); a.U64(n.add_sv_ptr);        // mov rcx, add_sv_ptr
+            a.B(0x48, 0x8D, 0x54, 0x24, 0x28);           // lea rdx, [rsp+0x28]
+            a.B(0x49, 0x89, 0xE8);                       // mov r8, rbp
+            a.B(0x45, 0x31, 0xC9);                       // xor r9d, r9d
+            a.B(0xC6, 0x44, 0x24, 0x20, 0x00);           // mov byte ptr [rsp+0x20], 0
+            a.B(0xFF, 0xD6);                             // call rsi
+            a.B(0x4C, 0x03, 0x64, 0x24, 0x28);           // add r12, [rsp+0x28]
+        }
+
+        if (!is_last) {
+            a.B(0x0F, 0x84); // jz rel32 epilogue_exit
+            early_exit_disp32s.push_back(a.code.size());
+            a.I32(0);
+        }
+
+        if (has_skip) {
+            const int32_t rel = static_cast<int32_t>(
+                static_cast<intptr_t>(a.code.size()) - static_cast<intptr_t>(skip_disp32 + 4u));
+            std::memcpy(a.code.data() + skip_disp32, &rel, 4);
+        }
+    }
+
+    const size_t epilogue_off = a.code.size();
+    for (size_t d_off : early_exit_disp32s) {
+        const int32_t rel = static_cast<int32_t>(
+            static_cast<intptr_t>(epilogue_off) - static_cast<intptr_t>(d_off + 4u));
+        std::memcpy(a.code.data() + d_off, &rel, 4);
+    }
+
+    a.B(0x4C, 0x89, 0x27); // mov [rdi], r12
+    if (desc.scope_guard_dtor != 0u) {
+        a.B(0x48, 0x8D, 0x4C, 0x24, 0x30); // lea rcx, [rsp+0x30]
+        a.B(0x48, 0xB8); a.U64(desc.scope_guard_dtor);
+        a.B(0xFF, 0xD0);                   // call rax
+    }
+    a.B(0x48, 0x89, 0xF8);       // mov rax, rdi
+    a.B(0x48, 0x83, 0xC4, 0x50); // add rsp, 0x50
+    a.B(0x41, 0x5C);             // pop r12
+    a.B(0x5F);                   // pop rdi
+    a.B(0x5E);                   // pop rsi
+    a.B(0x5D);                   // pop rbp
+    a.B(0x5B);                   // pop rbx
+    a.B(0xC3);                   // ret
+
+    if (a.overflowed) return nullptr;
+
+    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Formula);
+    if (!mem) return nullptr;
+
+    g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+    g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+    return reinterpret_cast<JitHoi4FormulaFn>(mem);
+}
+
+JitHoi4AndTriggerFn CompileHoi4AndTriggerToX64(const Hoi4AndChildDesc* children,
+                                               uint32_t count,
+                                               Hoi4TrigBoolMode mode) {
+    if (count > 64u) return nullptr;
+    if (count > 0u && !children) return nullptr;
+
+    const bool default_true = (mode != Hoi4TrigBoolMode::Or);
+    const bool skip_if_nz   = (mode == Hoi4TrigBoolMode::And);
+
+    X64Asm a;
+    if (count == 0u) {
+        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
+        if (default_true) {
+            a.B(0xB8); a.I32(1);     // mov eax, 1
+        } else {
+            a.B(0x31, 0xC0);         // xor eax, eax
+        }
+        a.B(0xC3);                   // ret
+        void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
+        if (!mem) return nullptr;
+        g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+        g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+        return reinterpret_cast<JitHoi4AndTriggerFn>(mem);
+    }
+
+    a.code.reserve(48u + static_cast<size_t>(count) * 64u);
+    // Prologue matching UnwindInfoTrig (13 bytes, 16-byte aligned):
+    a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (4)
+    a.B(0x53);                   // push rbx (5)
+    a.B(0x41, 0x55);             // push r13 (7)
+    a.B(0x41, 0x56);             // push r14 (9)
+    a.B(0x48, 0x83, 0xEC, 0x20); // sub rsp, 0x20 (13)
+
+    a.B(0x48, 0x89, 0xD3);       // mov rbx, rdx (scope_ctx)
+
+    std::vector<size_t> early_disp32s;
+    early_disp32s.reserve(count);
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& c = children[i];
+        if (!c.child_ptr || !c.eval_fn || !c.opt_fn) return nullptr;
+
+        a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
+        a.B(0x48, 0x89, 0xDA);               // mov rdx, rbx
+        a.B(0x48, 0xB8); a.U64(c.eval_fn);   // mov rax, vtable[3]
+        a.B(0xFF, 0xD0);                     // call rax
+        a.B(0x84, 0xC0);                     // test al, al
+        a.B(0x0F, skip_if_nz ? 0x85 : 0x84); // jnz (AND) or jz (NOR/OR) next_child
+        const size_t next_disp32 = a.code.size();
+        a.I32(0);
+
+        a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
+        a.B(0x48, 0xB8); a.U64(c.opt_fn);    // mov rax, vtable[2]
+        a.B(0xFF, 0xD0);                     // call rax
+        a.B(0x84, 0xC0);                     // test al, al
+        a.B(0x0F, 0x84);                     // jz rel32 early_ret
+        early_disp32s.push_back(a.code.size());
+        a.I32(0);
+
+        const int32_t rel_next = static_cast<int32_t>(
+            static_cast<intptr_t>(a.code.size()) - static_cast<intptr_t>(next_disp32 + 4u));
+        std::memcpy(a.code.data() + next_disp32, &rel_next, 4);
+    }
+
+    // default_ret:
+    if (default_true) {
+        a.B(0xB8); a.I32(1);   // mov eax, 1
+        a.B(0xEB, 0x02);       // jmp epi (+2 over xor eax,eax)
+    } else {
+        a.B(0x31, 0xC0);       // xor eax, eax
+        a.B(0xEB, 0x05);       // jmp epi (+5 over mov eax,1)
+    }
+
+    const size_t early_off = a.code.size();
+    for (size_t d_off : early_disp32s) {
+        const int32_t rel_e = static_cast<int32_t>(
+            static_cast<intptr_t>(early_off) - static_cast<intptr_t>(d_off + 4u));
+        std::memcpy(a.code.data() + d_off, &rel_e, 4);
+    }
+    if (default_true) {
+        a.B(0x31, 0xC0);       // xor eax, eax (AND/NOR early fail -> 0)
+    } else {
+        a.B(0xB8); a.I32(1);   // mov eax, 1   (OR early pass -> 1)
+    }
+
+    // epi:
+    a.B(0x48, 0x83, 0xC4, 0x20); // add rsp, 0x20
+    a.B(0x41, 0x5E);             // pop r14
+    a.B(0x41, 0x5D);             // pop r13
+    a.B(0x5B);                   // pop rbx
+    a.B(0xC3);                   // ret
+
+    if (a.overflowed) return nullptr;
+    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Trig);
+    if (!mem) return nullptr;
+
+    g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+    g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+    return reinterpret_cast<JitHoi4AndTriggerFn>(mem);
+}
+
+void ShutdownJit(bool process_terminating) noexcept {
+    if (process_terminating) return;
+    std::vector<JitSlab*> slabs;
+    AcquireSRWLockExclusive(&g_code_lock);
+    slabs.swap(g_all_slabs);
+    g_cur_slab = nullptr;
+    g_wx_dual_active.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_code_lock);
+
+    for (JitSlab* slab : slabs) {
+        if (!slab) continue;
+        if (slab->grow_tbl && g_fn_rtl_del_gft) {
+            g_fn_rtl_del_gft(slab->grow_tbl);
+            slab->grow_tbl = nullptr;
+        }
+        delete[] slab->rf_arr;
+        slab->rf_arr = nullptr;
+        eng::mem::FreeWxDualMap(slab->mem);
+        delete slab;
+    }
+}
+
 uint64_t GetJitCompiledCount()     { return g_jit_compiled.load(std::memory_order_relaxed); }
 uint64_t GetJitTrigCompiledCount() { return g_jit_trig_compiled.load(std::memory_order_relaxed); }
 uint64_t GetJitBytesEmitted()      { return g_jit_bytes.load(std::memory_order_relaxed); }
-bool     IsJitWxDualMapped()       { return g_wx_dual_active.load(std::memory_order_relaxed); }
+bool     IsJitWxDualMapped()       { return g_wx_dual_active.load(std::memory_order_acquire); }
 
 uint32_t GetJitCodeProtectionForTest(const void* fn_ptr) {
     if (!fn_ptr) return 0;

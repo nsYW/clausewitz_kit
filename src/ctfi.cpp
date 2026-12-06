@@ -7,10 +7,11 @@ namespace eu4_ctfi {
 
 namespace {
 
-inline bool IsValidTokenEntry(const uint8_t* ptr, size_t max_name_len, uint32_t& out_id, size_t& out_nlen) {
+inline bool IsValidTokenEntry(const uint8_t* ptr, size_t max_name_len, uint32_t max_token_id,
+                              uint32_t& out_id, size_t& out_nlen) {
     uint32_t id = 0;
     std::memcpy(&id, ptr, 4);
-    if (id == 0 || id >= 0x20000u) return false;
+    if (id == 0 || id >= max_token_id) return false;
     size_t n = 0;
     while (n < max_name_len && ptr[4 + n] != 0) {
         const uint8_t c = ptr[4 + n];
@@ -240,14 +241,15 @@ bool StaticTokenTable::Lookup(const char* keyword, uint8_t occurrence, uint32_t&
     return true;
 }
 
-bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
-                              StaticTokenTable& out,
-                              const TokenDiscoveryConfig& cfg) {
-    out = StaticTokenTable{};
-    if (!pe.valid || !pe.data.ptr || !cfg.anchor_keyword || !cfg.anchor_keyword[0]) return false;
+namespace {
 
-    const uint8_t* d_ptr = pe.data.ptr;
-    const uint32_t d_len = pe.data.SpanSize();
+bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
+                                       StaticTokenTable& out,
+                                       const TokenDiscoveryConfig& cfg) {
+    if (!sec.ptr || !cfg.anchor_keyword || !cfg.anchor_keyword[0]) return false;
+
+    const uint8_t* d_ptr = sec.ptr;
+    const uint32_t d_len = sec.SpanSize();
     const char* anchor = cfg.anchor_keyword;
     const size_t anchor_len = std::strlen(anchor) + 1u;
 
@@ -278,7 +280,7 @@ bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
                         uint32_t dummy_id = 0;
                         size_t dummy_len = 0;
                         const size_t max_nlen = std::min<size_t>(64u, (d_len > pos + 4u) ? (d_len - pos - 4u) : 0u);
-                        if (IsValidTokenEntry(d_ptr + pos, max_nlen, dummy_id, dummy_len)) {
+                        if (IsValidTokenEntry(d_ptr + pos, max_nlen, cfg.max_token_id, dummy_id, dummy_len)) {
                             cand_stride = pos - cand_off;
                             break;
                         }
@@ -299,7 +301,7 @@ bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
     while (start_off >= stride) {
         uint32_t pid = 0;
         size_t plen = 0;
-        if (IsValidTokenEntry(d_ptr + start_off - stride, stride - 4u, pid, plen)) {
+        if (IsValidTokenEntry(d_ptr + start_off - stride, stride - 4u, cfg.max_token_id, pid, plen)) {
             start_off -= stride;
         } else {
             break;
@@ -310,27 +312,48 @@ bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
     while (end_off + stride <= d_len) {
         uint32_t cid = 0;
         size_t clen = 0;
-        if (IsValidTokenEntry(d_ptr + end_off, stride - 4u, cid, clen)) {
+        if (IsValidTokenEntry(d_ptr + end_off, stride - 4u, cfg.max_token_id, cid, clen)) {
             end_off += stride;
         } else {
             break;
         }
     }
 
-    out.table_rva = pe.data.va + start_off;
+    const size_t entry_count = (end_off - start_off) / stride;
+    if (entry_count < cfg.min_entries) return false;
+
+    out = StaticTokenTable{};
+    out.table_rva = sec.va + start_off;
     out.stride = stride;
-    out.entry_count = (end_off - start_off) / stride;
+    out.entry_count = entry_count;
     out.name_to_ids.reserve(out.entry_count);
 
     for (uint32_t off = start_off; off < end_off; off += stride) {
         uint32_t tv = 0;
         size_t nlen = 0;
-        if (IsValidTokenEntry(d_ptr + off, stride - 4u, tv, nlen)) {
+        if (IsValidTokenEntry(d_ptr + off, stride - 4u, cfg.max_token_id, tv, nlen)) {
             std::string nm(reinterpret_cast<const char*>(d_ptr + off + 4), nlen);
             out.name_to_ids[std::move(nm)].push_back(tv);
         }
     }
-    return out.entry_count >= 1000;
+    return out.entry_count >= cfg.min_entries;
+}
+
+} // namespace
+
+bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
+                              StaticTokenTable& out,
+                              const TokenDiscoveryConfig& cfg) {
+    out = StaticTokenTable{};
+    if (!pe.valid || !cfg.anchor_keyword || !cfg.anchor_keyword[0]) return false;
+
+    if (pe.data.ptr && DiscoverStaticTokenTableInSection(pe.data, out, cfg)) {
+        return true;
+    }
+    if (cfg.scan_rdata && pe.rdata.ptr && DiscoverStaticTokenTableInSection(pe.rdata, out, cfg)) {
+        return true;
+    }
+    return false;
 }
 
 uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
@@ -351,6 +374,10 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
         if (info.len == 0) return 0;
 
         const uint32_t npc = pc + info.len;
+        if (info.is_endbr64) {
+            pc = npc;
+            continue;
+        }
 
         uint8_t rex = 0;
         const uint8_t map = ParseOpcodePrefix(p, info.opcode_off, rex);
@@ -365,6 +392,32 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
 
         if (map == 1) {
             if (op == 0x1F) { pc = npc; continue; }
+            if (op == 0x1E && info.len == 4u && p[0] == 0xF3u && p[1] == 0x0Fu &&
+                (p[3] == 0xFAu || p[3] == 0xFBu)) {
+                pc = npc;
+                continue;
+            }
+            if (op >= 0x40 && op <= 0x4F) {
+                const uint8_t modrm = p[info.modrm_off];
+                const uint8_t mod = (modrm >> 6) & 3;
+                const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7) | (rex_r ? 8 : 0));
+                const uint8_t rm  = static_cast<uint8_t>((modrm & 7) | (rex_b ? 8 : 0));
+                if (st.EvalCond(op)) {
+                    if (mod == 3) {
+                        st.SetReg(reg, st.GetReg(rm, rex_w), rex_w);
+                    } else {
+                        uint64_t ea = 0, val = 0;
+                        if (ComputeMemEa(st, p, info, rex, ea) &&
+                            ReadCodeOrRdata(pe, ea, rex_w ? 8u : 4u, val)) {
+                            st.SetReg(reg, val, rex_w);
+                        }
+                    }
+                } else if (!rex_w) {
+                    st.SetReg(reg, st.GetReg(reg, false), false);
+                }
+                pc = npc;
+                continue;
+            }
             if (op >= 0x80 && op <= 0x8F) {
                 pc = st.EvalCond(op) ? static_cast<uint32_t>(static_cast<int64_t>(npc) + info.rel32) : npc;
                 continue;
@@ -383,6 +436,32 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
                     if (ComputeMemEa(st, p, info, rex, ea) && ReadCodeOrRdata(pe, ea, w, val)) {
                         st.SetReg(reg, val, rex_w);
                     }
+                }
+                pc = npc;
+                continue;
+            }
+            if (op == 0xBE || op == 0xBF) {
+                const uint8_t modrm = p[info.modrm_off];
+                const uint8_t mod = (modrm >> 6) & 3;
+                const uint8_t reg = static_cast<uint8_t>(((modrm >> 3) & 7) | (rex_r ? 8 : 0));
+                const uint8_t rm  = static_cast<uint8_t>((modrm & 7) | (rex_b ? 8 : 0));
+                const size_t w = (op == 0xBE) ? 1u : 2u;
+                uint64_t raw = 0;
+                bool ok = false;
+                if (mod == 3) {
+                    raw = st.regs[rm];
+                    ok = true;
+                } else {
+                    uint64_t ea = 0;
+                    if (ComputeMemEa(st, p, info, rex, ea) && ReadCodeOrRdata(pe, ea, w, raw)) {
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    const int64_t sext = (w == 1u)
+                        ? static_cast<int64_t>(static_cast<int8_t>(raw & 0xFFu))
+                        : static_cast<int64_t>(static_cast<int16_t>(raw & 0xFFFFu));
+                    st.SetReg(reg, static_cast<uint64_t>(sext), rex_w);
                 }
                 pc = npc;
                 continue;
@@ -536,12 +615,57 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
             pc = npc;
             continue;
         }
-        if ((op == 0x05 || op == 0x2D || op == 0x3D) && info.imm_size == 4) {
+        if ((op == 0x05 || op == 0x25 || op == 0x2D || op == 0x3D) && info.imm_size == 4) {
             const int64_t imm = static_cast<int64_t>(sig_x64::ReadS32(p + info.imm_off));
             const uint64_t lhs = st.GetReg(0, rex_w);
             if (op == 0x05) st.SetReg(0, st.DoAdd(lhs, static_cast<uint64_t>(imm), rex_w), rex_w);
+            else if (op == 0x25) {
+                const uint64_t res = rex_w ? (lhs & static_cast<uint64_t>(imm))
+                                           : ((lhs & static_cast<uint64_t>(imm)) & 0xFFFFFFFFULL);
+                st.SetReg(0, res, rex_w);
+                st.zf = (res == 0ULL);
+                st.sf = rex_w ? ((res >> 63) != 0) : ((res >> 31) != 0);
+                st.cf = false;
+                st.of = false;
+            }
             else if (op == 0x2D) st.SetReg(0, st.DoSub(lhs, static_cast<uint64_t>(imm), rex_w), rex_w);
             else st.DoSub(lhs, static_cast<uint64_t>(imm), rex_w);
+            pc = npc;
+            continue;
+        }
+        if (op == 0xC1 && info.imm_size == 1) {
+            const uint8_t modrm = p[info.modrm_off];
+            if ((modrm >> 6) == 3) {
+                const uint8_t subop = (modrm >> 3) & 7;
+                const uint8_t dst = static_cast<uint8_t>((modrm & 7) | (rex_b ? 8 : 0));
+                const uint8_t cnt = static_cast<uint8_t>(p[info.imm_off] & (rex_w ? 63u : 31u));
+                if (cnt > 0u) {
+                    const uint64_t v = st.GetReg(dst, rex_w);
+                    uint64_t res = v;
+                    bool handled = true;
+                    if (subop == 4u) {
+                        res = rex_w ? (v << cnt) : (static_cast<uint32_t>(v) << cnt);
+                        st.cf = rex_w ? (((v >> (64u - cnt)) & 1u) != 0u)
+                                      : (((static_cast<uint32_t>(v) >> (32u - cnt)) & 1u) != 0u);
+                    } else if (subop == 5u) {
+                        res = rex_w ? (v >> cnt) : (static_cast<uint32_t>(v) >> cnt);
+                        st.cf = ((v >> (cnt - 1u)) & 1u) != 0u;
+                    } else if (subop == 7u) {
+                        res = rex_w
+                            ? static_cast<uint64_t>(static_cast<int64_t>(v) >> cnt)
+                            : static_cast<uint32_t>(static_cast<int32_t>(static_cast<uint32_t>(v)) >> cnt);
+                        st.cf = ((v >> (cnt - 1u)) & 1u) != 0u;
+                    } else {
+                        handled = false;
+                    }
+                    if (handled) {
+                        st.SetReg(dst, res, rex_w);
+                        st.zf = (rex_w ? res : (res & 0xFFFFFFFFULL)) == 0ULL;
+                        st.sf = rex_w ? ((res >> 63) != 0) : (((res >> 31) & 1u) != 0);
+                        st.of = false;
+                    }
+                }
+            }
             pc = npc;
             continue;
         }
@@ -583,6 +707,15 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
                                         : static_cast<int64_t>(sig_x64::ReadS32(p + info.imm_off));
                 if (subop == 0 && dst != 4) {
                     st.SetReg(dst, st.DoAdd(st.GetReg(dst, rex_w), static_cast<uint64_t>(imm), rex_w), rex_w);
+                } else if (subop == 4 && dst != 4) {
+                    const uint64_t res = rex_w
+                        ? (st.GetReg(dst, true) & static_cast<uint64_t>(imm))
+                        : ((st.GetReg(dst, false) & static_cast<uint64_t>(imm)) & 0xFFFFFFFFULL);
+                    st.SetReg(dst, res, rex_w);
+                    st.zf = (res == 0ULL);
+                    st.sf = rex_w ? ((res >> 63) != 0) : ((res >> 31) != 0);
+                    st.cf = false;
+                    st.of = false;
                 } else if (subop == 5 && dst != 4) {
                     st.SetReg(dst, st.DoSub(st.GetReg(dst, rex_w), static_cast<uint64_t>(imm), rex_w), rex_w);
                 } else if (subop == 7) {
@@ -603,8 +736,18 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
                 pc = npc;
                 continue;
             }
-            if (subop == 4 && mod == 3) {
-                const uint64_t tgt_va = st.regs[rm];
+            if (subop == 4) {
+                uint64_t tgt_va = 0;
+                if (mod == 3) {
+                    tgt_va = st.regs[rm];
+                } else if (info.has_rip_rel && info.disp_size == 4) {
+                    const int64_t slot_rva = static_cast<int64_t>(npc) + info.disp32;
+                    if (slot_rva < 0 || static_cast<uint64_t>(slot_rva) + 8u > pe.size_of_image) return 0;
+                    if (!ReadCodeOrRdata(pe, pe.ptr_base + static_cast<uint64_t>(slot_rva), 8u, tgt_va)) return 0;
+                } else {
+                    uint64_t ea = 0;
+                    if (!ComputeMemEa(st, p, info, rex, ea) || !ReadCodeOrRdata(pe, ea, 8u, tgt_va)) return 0;
+                }
                 if (tgt_va < pe.ptr_base || tgt_va - pe.ptr_base >= pe.size_of_image) return 0;
                 pc = static_cast<uint32_t>(tgt_va - pe.ptr_base);
                 continue;

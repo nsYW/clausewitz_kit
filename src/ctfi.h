@@ -23,6 +23,7 @@ struct TokenDiscoveryConfig {
     uint32_t    max_stride     = 1024u;
     uint32_t    max_token_id   = 0x20000u;
     size_t      min_entries    = 100u;
+    bool        scan_rdata     = false;
 };
 
 constexpr uint8_t kRegRdx = 2;

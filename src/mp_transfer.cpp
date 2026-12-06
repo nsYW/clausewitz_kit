@@ -115,7 +115,7 @@ void TransferWindowManager::Reset() {
     SrwLockGuard g(&lock_);
     for (auto& s : slots_) s = TransferSlot{};
     active_send_count_.store(0u, std::memory_order_release);
-    last_rx_ms_.store(0, std::memory_order_release);
+    last_rx_ms_.store(INT64_MIN, std::memory_order_release);
 }
 
 int TransferWindowManager::FindSlotLocked(uintptr_t key) const noexcept {
@@ -173,6 +173,7 @@ void TransferWindowManager::OnStartTransfer(uintptr_t transfer_key,
     s.backpressure_streak = 0u;
     s.last_progress_sec   = now_sec;
     s.backpressure_paused = false;
+    s.in_retransmit_probe = false;
     s.active              = true;
 
     RecomputeActiveCountLocked();
@@ -216,9 +217,11 @@ PumpPlan TransferWindowManager::OnAckReceived(uintptr_t transfer_key, int32_t ac
         if (acked_chunk > s.next_sent) s.next_sent = acked_chunk;
         s.last_progress_sec   = now_sec;
         s.backpressure_streak = 0u;
+        s.in_retransmit_probe = false;
     } else if (acked_chunk == -1 && s.next_sent == -1) {
         s.last_progress_sec   = now_sec;
         s.backpressure_streak = 0u;
+        s.in_retransmit_probe = false;
     }
 
     if (s.last_acked >= s.total_chunks - 1) {
@@ -280,24 +283,27 @@ PumpPlan TransferWindowManager::OnUpdateTick(uintptr_t transfer_key, double now_
         s.active = false;
         s.key    = 0u;
         RecomputeActiveCountLocked();
+        stats_completed_.fetch_add(1u, std::memory_order_relaxed);
         plan.handled = true;
         return plan;
     }
 
     // Before kickoff ACK (-1) arrives (nothing sent yet), let vanilla CLargeFile::Update handle
     // initial CStartFileTransfer timeout / abort cleanly so lost kickoff never hangs forever.
-    if (s.next_sent < 0 && s.last_acked < 0) {
+    if (s.max_sent < 0 && s.next_sent < 0 && s.last_acked < 0 && !s.backpressure_paused && !s.in_retransmit_probe) {
         return plan;
     }
 
     plan.handled = true;
 
     if (s.backpressure_paused) {
-        const int32_t desired_max = (std::min)(s.total_chunks - 1, s.last_acked + static_cast<int32_t>(s.target_window));
+        const int32_t eff_window = s.in_retransmit_probe ? 1 : static_cast<int32_t>(s.target_window);
+        const int32_t desired_max = (std::min)(s.total_chunks - 1, s.last_acked + eff_window);
         if (s.next_sent < desired_max) {
             s.backpressure_paused = false;
             plan.start_chunk      = s.next_sent + 1;
             plan.end_chunk_excl   = desired_max + 1;
+            plan.is_retransmit    = s.in_retransmit_probe;
             return plan;
         }
     }
@@ -318,6 +324,7 @@ PumpPlan TransferWindowManager::OnUpdateTick(uintptr_t transfer_key, double now_
         s.next_sent           = s.last_acked;
         s.last_progress_sec   = now_sec;
         s.backpressure_paused = false;
+        s.in_retransmit_probe = true;
         plan.start_chunk      = s.last_acked + 1;
         plan.end_chunk_excl   = s.last_acked + 2;
         plan.is_retransmit    = true;
@@ -334,7 +341,7 @@ void TransferWindowManager::NotifyChunkReceived(double now_sec) noexcept {
 bool TransferWindowManager::IsFlushBoostActive(double now_sec) const noexcept {
     if (active_send_count_.load(std::memory_order_acquire) > 0u) return true;
     const int64_t last_rx = last_rx_ms_.load(std::memory_order_acquire);
-    if (last_rx <= 0) return false;
+    if (last_rx == INT64_MIN) return false;
     const int64_t now_ms   = static_cast<int64_t>(now_sec * 1000.0);
     const int64_t grace_ms = rx_flush_grace_ms_.load(std::memory_order_acquire);
     return (now_ms >= last_rx) && ((now_ms - last_rx) <= grace_ms);

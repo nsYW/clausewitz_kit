@@ -184,6 +184,44 @@ uint32_t ReadLe32(const uint8_t* p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
+uint64_t ReadLe64(const uint8_t* p) {
+    return static_cast<uint64_t>(ReadLe32(p)) |
+           (static_cast<uint64_t>(ReadLe32(p + 4)) << 32);
+}
+
+bool ParseHex4(const std::string& s, size_t off, unsigned& out_val) noexcept {
+    if (off + 4u > s.size()) return false;
+    unsigned v = 0;
+    for (int h = 0; h < 4; ++h) {
+        const char c = s[off + static_cast<size_t>(h)];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(c - 'A' + 10);
+        else return false;
+    }
+    out_val = v;
+    return true;
+}
+
+void AppendUtf8CodePoint(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
 void InspectSingleModImpl(const wchar_t* mod_file_path,
                           const wchar_t* game_user_dir,
                           const ModProfileConfig& cfg,
@@ -300,31 +338,26 @@ void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mod
                     case 'r':  item.push_back('\r'); break;
                     case 't':  item.push_back('\t'); break;
                     case 'u': {
-                        if (i + 4 <= n) {
-                            unsigned cp = 0;
-                            bool hex_ok = true;
-                            for (int h = 0; h < 4; ++h) {
-                                char c = json[i + h];
-                                cp <<= 4;
-                                if (c >= '0' && c <= '9') cp |= static_cast<unsigned>(c - '0');
-                                else if (c >= 'a' && c <= 'f') cp |= static_cast<unsigned>(c - 'a' + 10);
-                                else if (c >= 'A' && c <= 'F') cp |= static_cast<unsigned>(c - 'A' + 10);
-                                else { hex_ok = false; break; }
-                            }
-                            if (hex_ok) {
-                                i += 4;
-                                if (cp < 0x80u) {
-                                    item.push_back(static_cast<char>(cp));
-                                } else if (cp < 0x800u) {
-                                    item.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                                    item.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        unsigned cp = 0;
+                        if (ParseHex4(json, i, cp)) {
+                            i += 4;
+                            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                                unsigned lo = 0;
+                                if (i + 6u <= n && json[i] == '\\' && json[i + 1u] == 'u' &&
+                                    ParseHex4(json, i + 2u, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                    i += 6u;
+                                    const uint32_t full_cp =
+                                        0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                    AppendUtf8CodePoint(item, full_cp);
                                 } else {
-                                    item.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                                    item.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                                    item.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                                    AppendUtf8CodePoint(item, 0xFFFDu);
                                 }
-                                break;
+                            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                                AppendUtf8CodePoint(item, 0xFFFDu);
+                            } else {
+                                AppendUtf8CodePoint(item, cp);
                             }
+                            break;
                         }
                         item.push_back('u');
                         break;
@@ -391,9 +424,48 @@ bool InspectZipArchive(const wchar_t* zip_path,
         return false;
     }
 
-    uint32_t cd_size   = ReadLe32(tail.data() + eocd_off + 12);
-    uint32_t cd_offset = ReadLe32(tail.data() + eocd_off + 16);
-    if (cd_size == 0 || cd_size > 32u * 1024u * 1024u || static_cast<uint64_t>(cd_offset) + cd_size > file_size) {
+    const uint16_t cd_entries16 = ReadLe16(tail.data() + eocd_off + 10);
+    uint64_t cd_size   = ReadLe32(tail.data() + eocd_off + 12);
+    uint64_t cd_offset = ReadLe32(tail.data() + eocd_off + 16);
+
+    const bool maybe_zip64 = (cd_size == 0xFFFFFFFFULL || cd_offset == 0xFFFFFFFFULL || cd_entries16 == 0xFFFFu);
+    const uint64_t eocd_abs_off = (file_size - tail_len) + static_cast<uint64_t>(eocd_off);
+    if (maybe_zip64 && eocd_abs_off >= 20ULL) {
+        uint8_t loc[20]{};
+        bool have_loc = false;
+        if (eocd_off >= 20) {
+            std::memcpy(loc, tail.data() + (eocd_off - 20), 20u);
+            have_loc = true;
+        } else {
+            LARGE_INTEGER loc_pos{};
+            loc_pos.QuadPart = static_cast<LONGLONG>(eocd_abs_off - 20ULL);
+            DWORD loc_rd = 0;
+            if (SetFilePointerEx(h, loc_pos, nullptr, FILE_BEGIN) &&
+                ReadFile(h, loc, 20u, &loc_rd, nullptr) && loc_rd == 20u) {
+                have_loc = true;
+            }
+        }
+        if (have_loc && ReadLe32(loc) == 0x07064B50u) {
+            const uint64_t z64_eocd_off = ReadLe64(loc + 8);
+            if (z64_eocd_off <= file_size && file_size - z64_eocd_off >= 56ULL) {
+                uint8_t z64[56]{};
+                LARGE_INTEGER z64_pos{};
+                z64_pos.QuadPart = static_cast<LONGLONG>(z64_eocd_off);
+                DWORD z64_rd = 0;
+                if (SetFilePointerEx(h, z64_pos, nullptr, FILE_BEGIN) &&
+                    ReadFile(h, z64, 56u, &z64_rd, nullptr) && z64_rd == 56u &&
+                    ReadLe32(z64) == 0x06064B50u) {
+                    const uint64_t z64_cd_size   = ReadLe64(z64 + 40);
+                    const uint64_t z64_cd_offset = ReadLe64(z64 + 48);
+                    if (cd_size == 0xFFFFFFFFULL)   cd_size   = z64_cd_size;
+                    if (cd_offset == 0xFFFFFFFFULL) cd_offset = z64_cd_offset;
+                }
+            }
+        }
+    }
+
+    if (cd_size == 0ULL || cd_size > 64ULL * 1024ULL * 1024ULL ||
+        cd_offset > file_size || cd_size > file_size - cd_offset) {
         CloseHandle(h);
         return false;
     }
@@ -404,9 +476,9 @@ bool InspectZipArchive(const wchar_t* zip_path,
         return false;
     }
 
-    std::vector<uint8_t> cd(cd_size);
+    std::vector<uint8_t> cd(static_cast<size_t>(cd_size));
     DWORD cd_rd = 0;
-    if (!ReadFile(h, cd.data(), cd_size, &cd_rd, nullptr) || cd_rd < cd_size) {
+    if (!ReadFile(h, cd.data(), static_cast<DWORD>(cd_size), &cd_rd, nullptr) || cd_rd < static_cast<DWORD>(cd_size)) {
         CloseHandle(h);
         return false;
     }
@@ -417,12 +489,27 @@ bool InspectZipArchive(const wchar_t* zip_path,
     size_t pos = 0;
     while (pos + 46 <= cd.size()) {
         if (ReadLe32(cd.data() + pos) != 0x02014B50u) break;
-        uint32_t uncomp_sz = ReadLe32(cd.data() + pos + 24);
+        uint64_t uncomp_sz = ReadLe32(cd.data() + pos + 24);
         uint16_t name_len  = ReadLe16(cd.data() + pos + 28);
         uint16_t extra_len = ReadLe16(cd.data() + pos + 30);
         uint16_t comm_len  = ReadLe16(cd.data() + pos + 32);
         size_t next_pos = pos + 46u + name_len + extra_len + comm_len;
         if (next_pos > cd.size()) break;
+
+        if (uncomp_sz == 0xFFFFFFFFULL && extra_len >= 4u) {
+            const uint8_t* ep = cd.data() + pos + 46u + name_len;
+            size_t eoff = 0u;
+            while (eoff + 4u <= extra_len) {
+                const uint16_t hid = ReadLe16(ep + eoff);
+                const uint16_t hsz = ReadLe16(ep + eoff + 2u);
+                if (eoff + 4u + hsz > extra_len) break;
+                if (hid == 0x0001u && hsz >= 8u) {
+                    uncomp_sz = ReadLe64(ep + eoff + 4u);
+                    break;
+                }
+                eoff += 4u + hsz;
+            }
+        }
 
         const char* ename = reinterpret_cast<const char*>(cd.data() + pos + 46);
         if (name_len > prefix_len + 4 && EndsWithICaseAscii(ename, name_len, ".txt")) {
@@ -538,6 +625,7 @@ ModDetectResult DetectActiveModProfile(const char* game_exe_dir, const ModProfil
     res.enabled_mod_count = static_cast<uint32_t>(mod_entries.size());
 
     for (const auto& entry : mod_entries) {
+        if (res.is_heavy_script) break;
         std::wstring rel = NormalizeSlashes(Utf8ToWide(entry));
         std::wstring full = rel;
         if (!IsAbsolutePathW(rel)) {

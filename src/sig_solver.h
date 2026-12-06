@@ -11,6 +11,7 @@ constexpr uint16_t kNoId = 0xFFFFu;
 
 struct IatDesc       { uint16_t sym_id; const char* dll; const char* fn; };
 struct StrDesc       { uint16_t sym_id; const char* str; uint16_t len_with_nul; };
+struct SuffixStrDesc { uint16_t sym_id; const char* suffix; uint16_t suffix_len; };
 struct CtfiKwDesc    { uint8_t is_trig; uint8_t occ; const char* keyword; };
 struct CtfiSymDesc   { uint16_t sym_id; uint16_t kw_idx; uint16_t vtbl_off; uint8_t deref_fn; uint16_t bind_fn; };
 struct AobDesc       { uint16_t fn_id; uint32_t blob_off; uint16_t len; };
@@ -35,6 +36,60 @@ struct MultiRevSlotSpec {
     uint16_t        ref_sym_id = kNoId;
     const uint16_t* dst_syms   = nullptr;
     size_t          expected_n = 0;
+};
+
+struct IatThunkDesc {
+    uint16_t    sym_id        = kNoId;
+    uint16_t    fn_id         = kNoId;
+    const char* dll           = nullptr;
+    const char* fn            = nullptr;
+    uint8_t     ord           = 0;
+    uint8_t     exp_cnt       = 0;
+    uint8_t     use_insn      = 0; // 0 = fn_begin, 1 = insn_rva, 2 = thunk_rva
+    uint8_t     require_pause = 0; // 1 = require F3 90 PAUSE inside caller function
+    uint32_t    max_fn_size   = 0; // 0 = no limit
+    uint32_t    require_imm32 = 0; // 0 = no filter
+};
+
+struct VtableSiblingDesc {
+    uint16_t sym_id             = kNoId;
+    uint16_t bind_fn            = kNoId;
+    uint16_t slot_sym_id        = kNoId;
+    uint16_t anchor_sym_id      = kNoId;
+    uint16_t anchor_fn_id       = kNoId;
+    uint16_t ref_wrapper_sym_id = kNoId;
+    uint16_t ref_wrapper_fn_id  = kNoId;
+    int32_t  rel_slot           = 1;
+};
+
+struct AffineOffsetDesc {
+    uint16_t off_id             = kNoId;
+    uint16_t parent_fn          = kNoId;
+    uint16_t site_sym_id        = kNoId;   // if != kNoId, target_insn_rva = sym_rvas[site_sym_id] + delta
+    uint32_t blob_off           = 0;       // scoped AOB fallback when site_sym_id == kNoId
+    uint16_t len                = 0;
+    uint8_t  delta              = 0;
+    uint8_t  root_arg_reg       = 1;       // 1 = RCX, 2 = RDX, 8 = R8, 9 = R9
+    uint8_t  expected_derefs    = 0;       // 0, 1, or 2
+    uint8_t  offset_level       = 0xFFu;   // 0..2, or 0xFF = use result.deref_lvl
+    uint8_t  expected_access_sz = 0;       // 0 = any, or 1/2/4/8
+    uint8_t  require_write      = 2;       // 0 = read, 1 = write, 2 = either
+    uint32_t min_offset         = 0;
+    uint32_t max_offset         = 0x10000u;
+    uint32_t required_align     = 1;
+};
+
+struct ImmFilterDesc {
+    uint16_t sym_id          = kNoId;
+    uint16_t fn_id           = kNoId;
+    uint32_t imm32           = 0;
+    uint32_t min_fn_size     = 0;
+    uint32_t max_fn_size     = 0;
+    uint32_t require_imm32_2 = 0;
+    uint8_t  ord             = 0;
+    uint8_t  exp_cnt         = 1;
+    uint8_t  use_insn        = 0; // 0 = fn_begin, 1 = insn_rva
+    uint8_t  dedup_fn        = 1; // 1 = keep first hit per fn_begin
 };
 
 struct SigTableView {
@@ -74,6 +129,18 @@ struct SigTableView {
     const RevPtrDesc*      vtbl_from_slot     = nullptr; size_t vtbl_from_cnt    = 0;
     const RevPtrDesc*      rev_data_descs     = nullptr; size_t rev_data_count   = 0;
     const StructOffDesc*   struct_off_descs   = nullptr; size_t struct_off_count = 0;
+
+    // Appended /GR- extensions (kept at end for aggregate-init ABI compatibility):
+    const SuffixStrDesc*   suffix_str_descs   = nullptr; size_t suffix_str_count = 0;
+    const RipXrefDesc*     late_rip_xref_descs = nullptr; size_t late_rip_xref_count = 0;
+
+    // Appended v3 Stage-A self-healing extensions (strictly after late_rip_xref_count):
+    const IatThunkDesc*      iat_thunk_descs  = nullptr; size_t iat_thunk_count  = 0;
+    const VtableSiblingDesc* vtable_sib_descs = nullptr; size_t vtable_sib_count = 0;
+    const AffineOffsetDesc*  affine_off_descs = nullptr; size_t affine_off_count = 0;
+    const ImmFilterDesc*     imm_filter_descs = nullptr; size_t imm_filter_count = 0;
+    const char* const*       sym_names        = nullptr;
+    const char* const*       off_names        = nullptr;
 };
 
 struct SolveStats {
@@ -88,10 +155,42 @@ struct SolveStats {
     double   t3_graph_ms        = 0.0;
 };
 
+struct SolveWithCacheOptions {
+    sig_engine::DiskCacheConfig cache_cfg{};
+    uint64_t                    base_table_hash     = 0;
+    const wchar_t*              overrides_json_path = nullptr;
+    const wchar_t*              pe_file_path        = nullptr;
+    bool                        compute_file_sha256 = false;
+    bool                        enable_cache        = true;
+    bool                        save_cache_on_miss  = true;
+    const uint16_t*             anchor_sym_ids      = nullptr;
+    size_t                      anchor_sym_count    = 0;
+    uint32_t                    max_auto_anchors    = 3u;
+    uint8_t*                    extra_blob          = nullptr;
+    uint32_t                    extra_bytes         = 0;
+};
+
 void SolveTable(const sig_engine::PeView& pe,
                 const SigTableView& view,
                 std::vector<uint32_t>& out_sym_rvas,
                 std::vector<uint32_t>& out_off_vals,
                 SolveStats& out_stats);
+
+void SolveTable(const sig_engine::PeView& pe,
+                const SigTableView& view,
+                const sig_engine::OverrideTable* overrides,
+                std::vector<uint32_t>& out_sym_rvas,
+                std::vector<uint32_t>& out_off_vals,
+                SolveStats& out_stats);
+
+bool SolveTableWithCacheAndOverrides(const sig_engine::PeView& pe,
+                                     const SigTableView& view,
+                                     const SolveWithCacheOptions& opts,
+                                     std::vector<uint32_t>& out_sym_rvas,
+                                     std::vector<uint32_t>& out_off_vals,
+                                     SolveStats& out_stats,
+                                     sig_engine::PeFingerprint* out_fp = nullptr,
+                                     sig_engine::OverrideTable* out_overrides = nullptr,
+                                     bool* out_from_cache = nullptr);
 
 }
