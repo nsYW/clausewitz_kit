@@ -83,7 +83,7 @@ private:
     uint32_t  vals_[kTableCap]{};
 };
 
-template <uint32_t kMaxItems = 1024u, uint32_t kMinItems = 9u>
+template <uint32_t kMaxItems = 1024u, uint32_t kMinItems = 9u, size_t kEwmaCap = 2048u>
 class DualEndLptDispatcher {
     static_assert(kMaxItems <= 65535u && kMinItems >= 1u && kMinItems <= kMaxItems,
                   "DualEndLptDispatcher requires 1 <= kMinItems <= kMaxItems <= 65535");
@@ -103,22 +103,17 @@ public:
             return false; // nested invocation falls back to vanilla
         }
 
-        struct SortItem {
-            uint32_t cost;
-            uint16_t orig_idx;
-        };
-        SortItem tmp[kMaxItems];
         for (uint32_t i = 0u; i < n; ++i) {
-            tmp[i].cost     = ewma_.Lookup(item_keys[i]);
-            tmp[i].orig_idx = static_cast<uint16_t>(i);
+            tmp_[i].cost     = ewma_.Lookup(item_keys[i]);
+            tmp_[i].orig_idx = static_cast<uint16_t>(i);
         }
-        std::sort(tmp, tmp + n, [](const SortItem& a, const SortItem& b) noexcept {
+        std::sort(tmp_, tmp_ + n, [](const SortItem& a, const SortItem& b) noexcept {
             if (a.cost != b.cost) return a.cost > b.cost;
             return a.orig_idx < b.orig_idx;
         });
 
         for (uint32_t slot = 0u; slot < n; ++slot) {
-            const uint16_t idx = tmp[slot].orig_idx;
+            const uint16_t idx = tmp_[slot].orig_idx;
             perm_[slot]        = idx;
             slot_keys_[slot]   = item_keys[idx];
             slot_cycles_[slot] = 0u;
@@ -185,6 +180,11 @@ public:
     }
 
 private:
+    struct SortItem {
+        uint32_t cost;
+        uint16_t orig_idx;
+    };
+
     alignas(64) std::atomic<uint64_t> packed_bounds_{0ULL};
     alignas(64) std::atomic<bool>     active_{false};
     std::atomic<bool>                 ready_{false};
@@ -193,7 +193,8 @@ private:
     uint16_t                          perm_[kMaxItems]{};
     uintptr_t                         slot_keys_[kMaxItems]{};
     uint32_t                          slot_cycles_[kMaxItems]{};
-    EwmaCostTable<2048u>              ewma_{};
+    SortItem                          tmp_[kMaxItems]{};
+    EwmaCostTable<kEwmaCap>           ewma_{};
 };
 
 } // namespace ckit::sched
