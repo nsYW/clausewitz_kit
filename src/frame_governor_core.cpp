@@ -21,8 +21,8 @@ void GovernorCore::Init(const GovernorPolicy& policy) {
     policy_ = policy;
     if (!(policy_.fg_speed5_render_ms > 0.0)) {
         policy_.fg_speed5_render_ms = 66.0;
-    } else if (policy_.fg_speed5_render_ms < 33.0) {
-        policy_.fg_speed5_render_ms = 33.0;
+    } else if (policy_.fg_speed5_render_ms < 4.0) {
+        policy_.fg_speed5_render_ms = 4.0;
     } else if (policy_.fg_speed5_render_ms > 125.0) {
         policy_.fg_speed5_render_ms = 125.0;
     }
