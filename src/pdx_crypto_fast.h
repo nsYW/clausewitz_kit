@@ -1,10 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Fast Bit-Exact RFC-1321 MD5 Transform & 4x-ILP MurmurHash3-32
-// Direct little-endian block loads, register-scheduled 64-round MD5 compression,
-// and 4-way ILP unrolled MurmurHash3_x86_32.
-// 100% bit-exact, header-only, zero dependencies, Win7-safe.
-// -----------------------------------------------------------------------------
+// Bit-exact RFC-1321 MD5 block compression & 4x-ILP MurmurHash3_x86_32.
 
 #include <bit>
 #include <cstddef>
@@ -13,10 +8,6 @@
 
 namespace ckit::crypto {
 
-// -----------------------------------------------------------------------------
-// RFC-1321 MD5 64-byte block compression (direct LE memcpy + register-scheduled
-// 64 rounds; eliminates per-byte unpack overhead in legacy Clausewitz MD5).
-// -----------------------------------------------------------------------------
 inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcept {
     uint32_t x[16];
     std::memcpy(x, block, 64u);
@@ -43,7 +34,6 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
         a_ = std::rotl(a_, s) + b_;
     };
 
-    // Round 1
     ff(a, b, c, d, x[ 0],  7, 0xd76aa478u); ff(d, a, b, c, x[ 1], 12, 0xe8c7b756u);
     ff(c, d, a, b, x[ 2], 17, 0x242070dbu); ff(b, c, d, a, x[ 3], 22, 0xc1bdceeeu);
     ff(a, b, c, d, x[ 4],  7, 0xf57c0fafu); ff(d, a, b, c, x[ 5], 12, 0x4787c62au);
@@ -53,7 +43,6 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     ff(a, b, c, d, x[12],  7, 0x6b901122u); ff(d, a, b, c, x[13], 12, 0xfd987193u);
     ff(c, d, a, b, x[14], 17, 0xa679438eu); ff(b, c, d, a, x[15], 22, 0x49b40821u);
 
-    // Round 2
     gg(a, b, c, d, x[ 1],  5, 0xf61e2562u); gg(d, a, b, c, x[ 6],  9, 0xc040b340u);
     gg(c, d, a, b, x[11], 14, 0x265e5a51u); gg(b, c, d, a, x[ 0], 20, 0xe9b6c7aau);
     gg(a, b, c, d, x[ 5],  5, 0xd62f105du); gg(d, a, b, c, x[10],  9, 0x02441453u);
@@ -63,7 +52,6 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     gg(a, b, c, d, x[13],  5, 0xa9e3e905u); gg(d, a, b, c, x[ 2],  9, 0xfcefa3f8u);
     gg(c, d, a, b, x[ 7], 14, 0x676f02d9u); gg(b, c, d, a, x[12], 20, 0x8d2a4c8au);
 
-    // Round 3
     hh(a, b, c, d, x[ 5],  4, 0xfffa3942u); hh(d, a, b, c, x[ 8], 11, 0x8771f681u);
     hh(c, d, a, b, x[11], 16, 0x6d9d6122u); hh(b, c, d, a, x[14], 23, 0xfde5380cu);
     hh(a, b, c, d, x[ 1],  4, 0xa4beea44u); hh(d, a, b, c, x[ 4], 11, 0x4bdecfa9u);
@@ -73,7 +61,6 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     hh(a, b, c, d, x[ 9],  4, 0xd9d4d039u); hh(d, a, b, c, x[12], 11, 0xe6db99e5u);
     hh(c, d, a, b, x[15], 16, 0x1fa27cf8u); hh(b, c, d, a, x[ 2], 23, 0xc4ac5665u);
 
-    // Round 4
     ii(a, b, c, d, x[ 0],  6, 0xf4292244u); ii(d, a, b, c, x[ 7], 10, 0x432aff97u);
     ii(c, d, a, b, x[14], 15, 0xab9423a7u); ii(b, c, d, a, x[ 5], 21, 0xfc93a039u);
     ii(a, b, c, d, x[12],  6, 0x655b59c3u); ii(d, a, b, c, x[ 3], 10, 0x8f0ccc92u);
@@ -89,9 +76,6 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     state[3] += d;
 }
 
-// -----------------------------------------------------------------------------
-// MurmurHash3_x86_32 finalizer (fmix32).
-// -----------------------------------------------------------------------------
 [[nodiscard]] inline constexpr uint32_t MurmurHash3_32_Fmix(uint32_t h) noexcept {
     h ^= h >> 16;
     h *= 0x85EBCA6Bu;
@@ -101,13 +85,8 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     return h;
 }
 
-// -----------------------------------------------------------------------------
-// Clausewitz incremental MurmurHash3_stream state update (4x ILP-unrolled k1
-// pre-mix hides 6-cycle imul/rol latency off the serial h1 chain).
-// Note: (rotl(h1 ^ k, 13) + 0xFADDAF14u) * 5u == rotl(h1 ^ k, 13) * 5u + 0xE6546B64u
-//       modulo 2^32 (exact algebraic identity, saves one add in LEA/ADD scheduling).
-// `carry` packs up to 3 buffered tail bytes in bits [31:8] and count (0..3) in [1:0].
-// -----------------------------------------------------------------------------
+// Identity mod 2^32: (rotl(h1 ^ k, 13) + 0xFADDAF14u) * 5u == rotl(h1 ^ k, 13) * 5u + 0xE6546B64u.
+// carry packs up to 3 tail bytes in bits [31:8] and count (0..3) in bits [1:0].
 inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
                                         uint32_t* carry_ptr,
                                         const uint8_t* data,
@@ -143,7 +122,6 @@ inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
     const uint8_t* p = data;
     const uint8_t* const end = data + n4;
 
-    // 4-way ILP unroll: overlap 4 independent k1 chains on superscalar ALU/MUL ports.
     while (p + 16 <= end) {
         uint32_t w0, w1, w2, w3;
         std::memcpy(&w0, p +  0, 4u);
@@ -183,9 +161,6 @@ inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
     *carry_ptr = (carry & 0xFFFFFF00u) | rem;
 }
 
-// -----------------------------------------------------------------------------
-// One-shot 4x-ILP MurmurHash3_x86_32 (100% bit-exact with reference MurmurHash3_x86_32).
-// -----------------------------------------------------------------------------
 [[nodiscard]] inline uint32_t MurmurHash3_32_Stream(const uint8_t* data,
                                                     size_t len,
                                                     uint32_t seed = 0u) noexcept {
@@ -198,7 +173,6 @@ inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
         const uint8_t* p = data;
         const uint8_t* const end = data + n4;
 
-        // 4-way ILP unroll: overlap 4 independent k1 multiply-rotate-multiply chains.
         while (p + 16 <= end) {
             uint32_t w0, w1, w2, w3;
             std::memcpy(&w0, p +  0, 4u);

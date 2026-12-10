@@ -775,10 +775,6 @@ void AssetMetaCache::clear() noexcept {
     ++mutation_gen_;
 }
 
-// -----------------------------------------------------------------------------
-// LocDedupIndex
-// -----------------------------------------------------------------------------
-
 size_t LocDedupIndex::TransparentStrHash::operator()(std::string_view sv) const noexcept {
     return static_cast<size_t>(HashNormalizedPathUtf8(sv));
 }

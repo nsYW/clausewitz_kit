@@ -1,9 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Persistent Cold-Startup Asset Metadata Cache &
-// Single-Pass Load-Order Localisation Override Deduplicator
-// 100% checksum-neutral, MP & Ironman safe, Win7-safe, deterministic.
-// -----------------------------------------------------------------------------
+// Persistent cold-startup asset metadata cache & load-order localisation override deduplicator.
 
 #include <atomic>
 #include <cstddef>
@@ -56,13 +52,11 @@ struct AssetMetaCacheStats {
     bool     dirty           = false;
 };
 
-// Deterministic FNV-1a 64-bit path hash helpers (normalizes '\' -> '/' and ASCII lowercase).
+// FNV-1a 64-bit path hash (normalizes '\' -> '/' and ASCII lowercase).
 [[nodiscard]] uint64_t HashAssetPath(std::string_view path) noexcept;
 [[nodiscard]] uint64_t HashAssetPath(std::wstring_view path) noexcept;
 
-// Persistent disk-backed binary metadata cache for cold-startup acceleration.
-// Keyed by (path_hash, file_size, mtime_100ns); stale size/mtime entries are
-// automatically evicted on lookup. Protected by SRWLOCK for multi-thread startup.
+// Disk-backed metadata cache keyed by (path_hash, file_size, mtime_100ns); protected by SRWLOCK.
 class AssetMetaCache {
 public:
     static constexpr uint32_t kFileMagic     = 0x43544D41u; // "AMTC"
@@ -92,13 +86,10 @@ public:
         put(key.path_hash, key.file_size, key.mtime_100ns, record);
     }
 
-    // Loads binary cache from disk. Missing, truncated, version-mismatched, or
-    // checksum-corrupted files are discarded cleanly (cache cleared, returns false).
     bool load_from_file(const std::wstring& path);
     bool load_from_file(std::string_view path);
 
-    // Atomically persists binary cache via sibling temp file + FlushFileBuffers +
-    // MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).
+    // Atomic persist via sibling temp file + FlushFileBuffers + MoveFileExW(WRITE_THROUGH).
     bool save_to_file(const std::wstring& path);
     bool save_to_file(std::string_view path);
 
@@ -122,12 +113,7 @@ private:
     uint64_t                                  mutation_gen_ = 0u;
 };
 
-// -----------------------------------------------------------------------------
-// LocDedupIndex: Single-pass load-order-aware localisation/YAML override
-// deduplicator (100% checksum-neutral, MP & Ironman safe).
-// Higher `load_order` wins; ties break deterministically by lexicographical
-// `physical_path` (greater physical_path wins, matching alphabetical override order).
-// -----------------------------------------------------------------------------
+// Load-order localisation override deduplicator: higher load_order wins; ties break by greater physical_path.
 struct LocCandidate {
     std::string logical_key;
     std::string physical_path;
@@ -152,13 +138,9 @@ public:
                             uint64_t         file_size,
                             uint64_t         mtime_100ns);
 
-    // Returns deduplicated winning files sorted deterministically by `logical_key`
-    // ascending along with `duplicate_count_skipped`.
     [[nodiscard]] LocWinningSet finalize_winning_set() const;
 
-    // O(1) zero-allocation check during engine's repeated scan passes.
-    // Returns true if (logical_key, physical_path) is the winning file, OR if
-    // `logical_key` was never registered (fail-open safety).
+    // Returns true if (logical_key, physical_path) wins or logical_key was never registered (fail-open).
     [[nodiscard]] bool should_parse(std::string_view logical_key,
                                     std::string_view physical_path) const noexcept;
 

@@ -1,12 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Parallel Deterministic Deferred File-Checksum Pipeline
-// Reads and hashes startup script/database files concurrently across worker
-// threads (or an external eng::par::DeterministicPool) while the main thread
-// proceeds, then reduces per-file digests in strict ascending `seq_index` order
-// to guarantee 100% bit-exact identical checksums (MP & Ironman safe).
-// Win7-safe, RtlDllShutdownInProgress-safe destructor.
-// -----------------------------------------------------------------------------
+// Parallel deferred file-checksum pipeline with strict ascending seq_index reduction.
 
 #include <atomic>
 #include <cstddef>
@@ -31,9 +24,7 @@ struct DeferredChecksumStats {
     bool     cancelled       = false;
 };
 
-// Per-file/buffer hash callback invoked on worker threads.
-// Must write at most 32 bytes into `out_digest`, set `out_digest_len` in [1..32],
-// and return true on success.
+// Worker hash callback: writes <= 32 bytes to out_digest and sets out_digest_len in [1..32].
 using HashChunkFn = std::function<bool(
     uint32_t       seq_index,
     const uint8_t* data,
@@ -41,8 +32,6 @@ using HashChunkFn = std::function<bool(
     uint8_t        out_digest[32],
     uint32_t&      out_digest_len)>;
 
-// Sequential ordered reduction callback invoked on the calling thread in strict
-// ascending `seq_index` order [0..N-1].
 using ReduceFn = std::function<void(
     uint32_t       seq_index,
     const uint8_t* digest_bytes,
@@ -59,32 +48,22 @@ public:
     DeferredChecksumPipeline(const DeferredChecksumPipeline&) = delete;
     DeferredChecksumPipeline& operator=(const DeferredChecksumPipeline&) = delete;
 
-    // Enqueues a file path to be read and hashed asynchronously on workers.
-    // Returns false if the pipeline is currently running.
     bool enqueue_file(uint32_t seq_index, std::wstring file_path);
     bool enqueue_file(uint32_t seq_index, std::string_view file_path);
 
-    // Enqueues an in-memory buffer to be hashed asynchronously on workers.
-    // Returns false if the pipeline is currently running.
     bool enqueue_buffer(uint32_t seq_index, std::vector<uint8_t> bytes);
 
-    // Launches parallel hashing across worker threads (or an optional external
-    // `eng::par::DeterministicPool`). Sorts items by ascending `seq_index`
-    // prior to dispatch. Returns false if already running or callback is empty.
+    // Sorts items by ascending seq_index and launches parallel hashing; returns false if busy.
     bool start_async(
         HashChunkFn                  per_file_hash_fn,
         uint32_t                     max_threads = 0u,
         eng::par::DeterministicPool* pool        = nullptr);
 
-    // Joins active workers and feeds every digest slot [0..N-1] in strict
-    // ascending `seq_index` order into `reduce_fn`.
-    // Returns true iff all enqueued items succeeded without cancellation.
+    // Joins workers and invokes reduce_fn in ascending seq_index order; true iff all succeeded.
     bool finalize_ordered(ReduceFn reduce_fn);
 
-    // Requests cancellation and joins all active workers cleanly.
     void cancel_and_join() noexcept;
 
-    // Cancels/joins any active run and clears all queued items and slots.
     void reset() noexcept;
 
     [[nodiscard]] bool is_running() const noexcept;

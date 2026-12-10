@@ -1,12 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Unified Sharded-Parallel + Zip + Async/Sync Save Pipeline Bridge
-// Combines eng::save::ParallelSaveArena + eng::save::AsyncCommitSpool +
-// eng::zip::BuildSingleEntryZip into a single deterministic, MP-safe API:
-//   - SinglePlayerLocal / MultiplayerLocal -> AsyncBackground atomic disk commit
-//   - MultiplayerHotjoin                   -> SyncDirect deterministic commit /
-//                                             in-memory buffer delivery
-// -----------------------------------------------------------------------------
+// Unified sharded-parallel + zip + async/sync save pipeline bridge (SP/MP local async, hotjoin sync).
 
 #include "async_commit_spool.h"
 #include "parallel_save_arena.h"
@@ -70,13 +63,7 @@ public:
     SavePipelineBridge(const SavePipelineBridge&) = delete;
     SavePipelineBridge& operator=(const SavePipelineBridge&) = delete;
 
-    // 1-call bridge:
-    //   1. Runs deterministic parallel entity serialization into sharded memory buffers
-    //      via eng::save::ParallelSaveArena (byte-identical to sequential [0..entity_count-1]).
-    //   2. Selects AsyncBackground (SP/MP local) or SyncDirect (MP Hotjoin) via select_commit_mode(ctx).
-    //   3. Compresses in-memory via eng::zip::BuildSingleEntryZip (or flattens raw bytes if !opts.compress_zip),
-    //      invokes optional on_buffer_ready (e.g. MP Hotjoin network stream handoff), and atomically
-    //      commits to target_path if non-empty.
+    // Serializes entities in deterministic sharded order, optionally zips, and commits via async/sync spool.
     template <typename SerializeFn>
     bool commit_sharded_zip(
         SaveContext           ctx,
@@ -106,7 +93,6 @@ public:
             std::move(on_buffer_ready));
     }
 
-    // Commits a pre-serialized ShardedSavePayload through the same zip + async/sync spool path.
     bool commit_payload_zip(
         SaveContext                   ctx,
         const std::wstring&           target_path,

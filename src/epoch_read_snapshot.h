@@ -1,12 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: 64-Byte Aligned Epoch-Stamped Dense Read Snapshot
-// Immutable strategic-query snapshot container (e.g., country strength,
-// diplomacy, threat, supply arrays) with O(1) epoch invalidation, deterministic
-// ascending-index rebuild, cache-line-aligned contiguous backing storage, and
-// double-blind equivalence verification.
-// 100% standard C++20, header-only, Win7-safe, MP & Ironman deterministic.
-// -----------------------------------------------------------------------------
+// 64-byte aligned epoch-stamped dense read snapshot (single-writer, quiescent concurrent reads).
 
 #include <atomic>
 #include <cstddef>
@@ -94,13 +87,8 @@ struct EpochReadSnapshotStats {
     uint64_t verify_mismatches = 0u;
 };
 
-// Concurrency contract (Single-Writer / Quiescent-Read Phase):
-// - `bump_epoch()` / `invalidate()` are lock-free and safe from any mutation hook.
-// - `rebuild()` / `ensure_fresh()` / `clear()` / `reserve()` must execute on a single
-//   writer thread while no concurrent reader is dereferencing `data_` / `view()`.
-// - Lock-free concurrent reads (`view()`, `operator[]`, `at()`, `try_at()`, `is_fresh()`)
-//   are safe during quiescent read phases once `rebuild()` publishes `built_epoch_` with
-//   release semantics.
+// Concurrency: bump_epoch() is lock-free from any writer; rebuild()/clear()/reserve()
+// require a single writer during quiescent read phases; reads synchronize via built_epoch_.
 template <typename T>
 class alignas(64) EpochReadSnapshot {
     static_assert(std::is_default_constructible_v<T>,
@@ -117,26 +105,20 @@ public:
     EpochReadSnapshot(const EpochReadSnapshot&) = delete;
     EpochReadSnapshot& operator=(const EpochReadSnapshot&) = delete;
 
-    // O(1) epoch invalidation. Safe to call from any mutation hook.
     void bump_epoch() noexcept {
         uint64_t next = epoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         if (next == 0u) [[unlikely]] {
-            // Skip sentinel epoch 0 on 64-bit wraparound.
+            // Skip sentinel epoch 0 on wraparound.
             epoch_.fetch_add(1u, std::memory_order_acq_rel);
         }
         stats_invalidations_.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    // Alias for bump_epoch().
     void invalidate() noexcept {
         bump_epoch();
     }
 
-    // Rebuilds the dense 64-byte-aligned snapshot array in deterministic ascending
-    // index order [0 .. count - 1] and stamps built_epoch_ to the observed epoch.
-    // Clears built_epoch_ to 0 before mutating `data_` so any thrown exception leaves
-    // the snapshot cleanly stale.
-    // Supports either `T fn(size_t idx)` or `void fn(size_t idx, T& out)`.
+    // Clears built_epoch_ before mutating data_ so exceptions leave the snapshot stale.
     template <typename FillFn>
     void rebuild(size_t count, FillFn&& fn) {
         built_epoch_.store(0u, std::memory_order_release);
@@ -157,8 +139,6 @@ public:
         stats_rebuilds_.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    // Lazy rebuild helper: rebuilds only if stale (or if element count changed).
-    // Returns true if a rebuild occurred, false if the existing snapshot was already fresh.
     template <typename FillFn>
     bool ensure_fresh(size_t count, FillFn&& fn) {
         if (is_fresh() && data_.size() == count) {
@@ -168,7 +148,6 @@ public:
         return true;
     }
 
-    // O(1) freshness check against current atomic epoch.
     [[nodiscard]] bool is_fresh() const noexcept {
         const uint64_t built = built_epoch_.load(std::memory_order_acquire);
         const uint64_t cur   = epoch_.load(std::memory_order_acquire);
@@ -183,7 +162,6 @@ public:
         return built_epoch_.load(std::memory_order_acquire);
     }
 
-    // Read-only contiguous span over the 64-byte-aligned dense array.
     [[nodiscard]] std::span<const T> view() const noexcept {
         return std::span<const T>(data_.data(), data_.size());
     }
@@ -204,7 +182,6 @@ public:
         return data_.empty();
     }
 
-    // Bounds-checked element access.
     [[nodiscard]] const T& at(size_t idx) const {
         if (idx >= data_.size()) {
             throw std::out_of_range("EpochReadSnapshot::at index out of range");
@@ -212,12 +189,10 @@ public:
         return data_[idx];
     }
 
-    // Unchecked element access for hot loops after bounds check.
     [[nodiscard]] const T& operator[](size_t idx) const noexcept {
         return data_[idx];
     }
 
-    // Non-throwing pointer lookup; returns nullptr if stale or out of range.
     [[nodiscard]] const T* try_at(size_t idx) const noexcept {
         if (!is_fresh() || idx >= data_.size()) {
             return nullptr;
@@ -225,12 +200,7 @@ public:
         return &data_[idx];
     }
 
-    // Double-blind equivalence checker for a single index.
-    // Accepts `T ref_fn()` or `T ref_fn(size_t idx)`.
-    // Increments `verify_mismatches` if snapshot is stale, idx is out of range,
-    // or snapshot value disagrees with the reference oracle.
-    // If `epoch_` bumps concurrently while `ref_fn()` executes, returns false
-    // WITHOUT recording a false OOS mismatch.
+    // Returns false without incrementing verify_mismatches if epoch_ advances during ref_fn().
     template <typename RefFn, typename EqFn = detail::DefaultSnapshotEqual<T>>
     [[nodiscard]] bool verify_against(size_t idx, RefFn&& ref_fn, EqFn&& eq = EqFn{}) const {
         stats_verify_checks_.fetch_add(1u, std::memory_order_relaxed);
@@ -260,7 +230,6 @@ public:
         return true;
     }
 
-    // Verifies every index [0 .. size() - 1] in deterministic ascending order.
     template <typename RefFn, typename EqFn = detail::DefaultSnapshotEqual<T>>
     [[nodiscard]] bool verify_all(RefFn&& ref_fn, EqFn&& eq = EqFn{}) const {
         bool all_ok = is_fresh();

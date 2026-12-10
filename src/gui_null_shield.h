@@ -1,9 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Generic CGui Deleted-Object Compaction & Null-Crash Shield
-// Prevents vanilla Clausewitz NULL-widget dereference during massive late-game
-// UI teardowns while preserving exact compaction order and re-entrant dtor safety.
-// -----------------------------------------------------------------------------
+// Null-safe, re-entrant CGui::CleanupDeletedGuiObjects compaction helper.
 
 #include <atomic>
 #include <cstddef>
@@ -24,9 +20,7 @@ struct GuiCleanupLayout {
     size_t   widget_dtor_slot;  // e.g. 7 (0x38 / 8)
 };
 
-// Re-entrant, null-safe Clausewitz CGui::CleanupDeletedGuiObjects executor.
-// Re-reads list2 pointer and count on every iteration so destructors that push
-// or reallocate list2 remain 100% consistent with vanilla engine behavior.
+// Re-reads list2 pointer/count every iteration so re-entrant widget dtors stay consistent.
 template <typename PostCleanupFn>
 inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
                                          const GuiCleanupLayout& lay,
@@ -37,7 +31,6 @@ inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
     gui[lay.off_busy_flag]  = 1u;
     gui[lay.off_dirty_flag] = 0u;
 
-    // Pass 1: compact observer/secondary pointer list (no destructors invoked)
     const int32_t n1 = *reinterpret_cast<const int32_t*>(gui + lay.off_list1_cnt);
     if (n1 > 0) {
         uint8_t** const list1 = *reinterpret_cast<uint8_t***>(gui + lay.off_list1_ptr);
@@ -66,7 +59,6 @@ inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
         }
     }
 
-    // Pass 2: destroy & compact primary widget list (re-reads ptr & count on every step)
     int32_t dst2 = 0;
     for (int32_t i = 0; i < *reinterpret_cast<const int32_t*>(gui + lay.off_list2_cnt); ++i) {
         uint8_t** const list2 = *reinterpret_cast<uint8_t***>(gui + lay.off_list2_ptr);

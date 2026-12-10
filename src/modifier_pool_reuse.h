@@ -1,11 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: In-Place Sparse Modifier Reset Buffer & Immutable Shared
-// Modifier Template Table.
-// Eliminates per-tick full modifier array clears/reallocations and per-thread
-// static modifier deep copies across EU4, HOI4, and Stellaris.
-// Strictly header-only C++20, Win7-safe, 100% deterministic & MP-safe.
-// -----------------------------------------------------------------------------
+// Sparse in-place modifier reset buffer & post-freeze immutable shared modifier table.
 
 #include <algorithm>
 #include <atomic>
@@ -22,16 +16,10 @@
 #include <utility>
 #include <vector>
 
+#include "ptr_hash.h"
+
 namespace ckit::mod {
 
-// -----------------------------------------------------------------------------
-// ModifierResetStats & ModifierResetBuffer<SlotT>
-//
-// Tracks touched modifier indices in a compact `dirty_indices_` vector paired
-// with a deduplicating bitset so `reset_in_place()` zeroes ONLY touched slots
-// in O(active) time, falling back to a linear clear when `active > size / 2`.
-// Preserves all backing vector capacities across ticks (zero heap alloc/free).
-// -----------------------------------------------------------------------------
 struct ModifierResetStats {
     uint64_t touches              = 0u;
     uint64_t sparse_resets        = 0u;
@@ -69,8 +57,12 @@ class ModifierResetBuffer {
     void mark_dirty(size_t idx) noexcept {
         const size_t word = idx >> 6u;
         const uint64_t bit = uint64_t{1u} << (idx & 63u);
-        if ((dirty_bitmap_[word] & bit) == 0u) {
-            dirty_bitmap_[word] |= bit;
+        const uint64_t prev = dirty_bitmap_[word];
+        if ((prev & bit) == 0u) {
+            if (prev == 0u) {
+                dirty_words_.push_back(static_cast<uint32_t>(word));
+            }
+            dirty_bitmap_[word] = prev | bit;
             dirty_indices_.push_back(static_cast<uint32_t>(idx));
         }
         ++stats_.touches;
@@ -86,8 +78,6 @@ public:
         init(slot_count);
     }
 
-    // Allocates backing storage once for `slot_count` modifier slots.
-    // All subsequent ticks reuse this capacity with zero heap allocations.
     void init(size_t slot_count) {
         if (slot_count > static_cast<size_t>((std::numeric_limits<uint32_t>::max)())) {
             throw std::length_error("ModifierResetBuffer slot_count exceeds uint32_t");
@@ -95,11 +85,12 @@ public:
         slots_.assign(slot_count, SlotT{});
         const size_t words = (slot_count + 63u) >> 6u;
         dirty_bitmap_.assign(words, 0u);
+        dirty_words_.clear();
+        dirty_words_.reserve(words);
         dirty_indices_.clear();
         dirty_indices_.reserve(slot_count);
     }
 
-    // Marks slot `idx` dirty (O(1) deduplicated) and returns a mutable reference.
     [[nodiscard]] SlotT& touch(size_t idx) {
         if (idx >= slots_.size()) {
             throw std::out_of_range("ModifierResetBuffer::touch index out of range");
@@ -108,7 +99,6 @@ public:
         return slots_[idx];
     }
 
-    // Unchecked hot-path touch for callers that already validated `idx < size()`.
     [[nodiscard]] SlotT& touch_unchecked(size_t idx) noexcept {
         mark_dirty(idx);
         return slots_[idx];
@@ -142,8 +132,6 @@ public:
         return (dirty_bitmap_[idx >> 6u] & (uint64_t{1u} << (idx & 63u))) != 0u;
     }
 
-    // Resets all touched slots back to default `SlotT{}` in-place without
-    // freeing or reallocating any backing buffer.
     void reset_in_place() noexcept(
         std::is_trivially_copyable_v<SlotT> ||
         (std::is_nothrow_default_constructible_v<SlotT> &&
@@ -166,6 +154,7 @@ public:
             if (!dirty_bitmap_.empty()) {
                 std::memset(dirty_bitmap_.data(), 0, dirty_bitmap_.size() * sizeof(uint64_t));
             }
+            dirty_words_.clear();
             dirty_indices_.clear();
             ++stats_.full_resets;
             stats_.slots_cleared_full += static_cast<uint64_t>(count);
@@ -174,8 +163,11 @@ public:
 
         for (uint32_t idx : dirty_indices_) {
             slots_[idx] = SlotT{};
-            dirty_bitmap_[idx >> 6u] = 0u;
         }
+        for (uint32_t w : dirty_words_) {
+            dirty_bitmap_[w] = 0u;
+        }
+        dirty_words_.clear();
         dirty_indices_.clear();
         ++stats_.sparse_resets;
         stats_.slots_cleared_sparse += static_cast<uint64_t>(active);
@@ -202,15 +194,11 @@ public:
 private:
     std::vector<SlotT>    slots_{};
     std::vector<uint32_t> dirty_indices_{};
+    std::vector<uint32_t> dirty_words_{};
     std::vector<uint64_t> dirty_bitmap_{};
     Stats                 stats_{};
 };
 
-// -----------------------------------------------------------------------------
-// DefaultModifierKeyHasher<KeyT>
-// Deterministic, stdlib-independent 64-bit mixer supporting integral, enum,
-// pointer, std::string/std::string_view, and unique-representation POD keys.
-// -----------------------------------------------------------------------------
 template <typename KeyT>
 struct DefaultModifierKeyHasher {
     [[nodiscard]] static constexpr uint64_t Mix64(uint64_t x) noexcept {
@@ -259,17 +247,7 @@ struct DefaultModifierKeyHasher {
     }
 };
 
-// -----------------------------------------------------------------------------
-// SharedModifierTable<KeyT, ModT, Hasher>
-//
-// Post-initialization immutable read-only table of static modifier templates
-// (buildings, ideas, policies, traits, technologies).
-// - Populate during single-threaded startup via `insert()` / `emplace()`.
-// - Call `freeze()` to build a compact power-of-2 open-addressed lookup index
-//   over dense immutable storage.
-// - After `freeze()`, `get(key)` returns a zero-copy `const ModT*` in O(1)
-//   with zero locks and zero heap allocations across arbitrary worker threads.
-// -----------------------------------------------------------------------------
+// Populate single-threaded via insert()/emplace(), then freeze() for lock-free concurrent get().
 template <
     typename KeyT,
     typename ModT,
@@ -300,32 +278,51 @@ private:
         return cap;
     }
 
-    template <typename LookupT>
-    [[nodiscard]] const ModT* lookup_impl(const LookupT& key) const noexcept {
-        if (frozen_.load(std::memory_order_acquire)) {
-            if (index_slots_.empty()) {
-                return nullptr;
-            }
-            const uint64_t h = hasher_(key);
-            const size_t mask = index_slots_.size() - 1u;
+    void rebuild_index_slots(size_t min_slots) {
+        const size_t table_cap = next_power_of_two(min_slots);
+        index_slots_.assign(table_cap, IndexSlot{0u, kEmptySlot});
+        const size_t mask = table_cap - 1u;
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(entries_.size()); ++i) {
+            const uint64_t h = hasher_(entries_[i].key);
             size_t pos = static_cast<size_t>(h) & mask;
-            for (;;) {
-                const IndexSlot& s = index_slots_[pos];
-                if (s.entry_idx == kEmptySlot) {
-                    return nullptr;
-                }
-                if (s.hash == h && entries_[s.entry_idx].key == key) {
-                    return &entries_[s.entry_idx].value;
-                }
+            while (index_slots_[pos].entry_idx != kEmptySlot) {
                 pos = (pos + 1u) & mask;
             }
+            index_slots_[pos].hash      = h;
+            index_slots_[pos].entry_idx = i;
         }
-        for (const Entry& e : entries_) {
-            if (e.key == key) {
-                return &e.value;
+    }
+
+    template <typename LookupT>
+    [[nodiscard]] const ModT* lookup_impl(const LookupT& key) const noexcept {
+        (void)frozen_.load(std::memory_order_acquire);
+        if (use_ptrhash_) {
+            if (entries_.empty()) {
+                return nullptr;
             }
+            const uint64_t h    = hasher_(key);
+            const uint32_t slot = ptr_hash_.LookupSlot(h);
+            if (slot < entries_.size() && entries_[slot].key == key) {
+                return &entries_[slot].value;
+            }
+            return nullptr;
         }
-        return nullptr;
+        if (index_slots_.empty()) {
+            return nullptr;
+        }
+        const uint64_t h = hasher_(key);
+        const size_t mask = index_slots_.size() - 1u;
+        size_t pos = static_cast<size_t>(h) & mask;
+        for (;;) {
+            const IndexSlot& s = index_slots_[pos];
+            if (s.entry_idx == kEmptySlot) {
+                return nullptr;
+            }
+            if (s.hash == h && entries_[s.entry_idx].key == key) {
+                return &entries_[s.entry_idx].value;
+            }
+            pos = (pos + 1u) & mask;
+        }
     }
 
 public:
@@ -344,25 +341,50 @@ public:
             return;
         }
         entries_.reserve(count);
+        if (count > 0u) {
+            const size_t min_slots = (count <= ((std::numeric_limits<size_t>::max)() >> 1u))
+                ? (count * 2u)
+                : count;
+            const size_t target_cap = next_power_of_two(min_slots);
+            if (target_cap > index_slots_.size()) {
+                rebuild_index_slots(target_cap);
+            }
+        }
     }
 
-    // Inserts or updates a static modifier template prior to `freeze()`.
-    // Returns false if the table is already frozen or entry limit is reached.
     bool insert(const KeyT& key, ModT value) {
         if (frozen_.load(std::memory_order_acquire)) {
             return false;
         }
-        for (Entry& e : entries_) {
-            if (e.key == key) {
-                e.value = std::move(value);
+        const size_t next_count = entries_.size() + 1u;
+        const size_t min_slots = (next_count <= ((std::numeric_limits<size_t>::max)() >> 1u))
+            ? (next_count * 2u)
+            : next_count;
+        if (index_slots_.empty() || min_slots > index_slots_.size()) {
+            rebuild_index_slots(min_slots);
+        }
+
+        const uint64_t h = hasher_(key);
+        const size_t mask = index_slots_.size() - 1u;
+        size_t pos = static_cast<size_t>(h) & mask;
+        for (;;) {
+            IndexSlot& s = index_slots_[pos];
+            if (s.entry_idx == kEmptySlot) {
+                if (entries_.size() >= static_cast<size_t>(kEmptySlot - 1u)) {
+                    return false;
+                }
+                const uint32_t new_idx = static_cast<uint32_t>(entries_.size());
+                entries_.push_back(Entry{key, std::move(value)});
+                s.hash      = h;
+                s.entry_idx = new_idx;
                 return true;
             }
+            if (s.hash == h && entries_[s.entry_idx].key == key) {
+                entries_[s.entry_idx].value = std::move(value);
+                return true;
+            }
+            pos = (pos + 1u) & mask;
         }
-        if (entries_.size() >= static_cast<size_t>(kEmptySlot - 1u)) {
-            return false;
-        }
-        entries_.push_back(Entry{key, std::move(value)});
-        return true;
     }
 
     template <typename... Args>
@@ -370,40 +392,85 @@ public:
         return insert(key, ModT(std::forward<Args>(args)...));
     }
 
-    // Seals the table and builds a compact power-of-2 open-addressed index
-    // (load factor <= 50%) for lock-free O(1) concurrent worker reads.
     void freeze() {
         if (frozen_.load(std::memory_order_acquire)) {
             return;
         }
+        use_ptrhash_ = false;
+        ptr_hash_.Clear();
         entries_.shrink_to_fit();
-        index_slots_.clear();
-        if (!entries_.empty()) {
+        if (entries_.empty()) {
+            index_slots_.clear();
+        } else {
             const size_t min_slots = (entries_.size() <= ((std::numeric_limits<size_t>::max)() >> 1u))
                 ? (entries_.size() * 2u)
                 : entries_.size();
-            const size_t table_cap = next_power_of_two(min_slots);
-            index_slots_.assign(table_cap, IndexSlot{0u, kEmptySlot});
-            const size_t mask = table_cap - 1u;
-            for (uint32_t i = 0u; i < static_cast<uint32_t>(entries_.size()); ++i) {
-                const uint64_t h = hasher_(entries_[i].key);
-                size_t pos = static_cast<size_t>(h) & mask;
-                while (index_slots_[pos].entry_idx != kEmptySlot) {
-                    pos = (pos + 1u) & mask;
-                }
-                index_slots_[pos].hash      = h;
-                index_slots_[pos].entry_idx = i;
+            const size_t ideal_cap = next_power_of_two(min_slots);
+            if (index_slots_.size() != ideal_cap) {
+                rebuild_index_slots(ideal_cap);
             }
         }
         frozen_.store(true, std::memory_order_release);
     }
 
-    // Lock-free O(1) zero-copy lookup after `freeze()`.
+    // Opt-in PtrHash MPHF freeze (falls back to standard freeze() on build failure).
+    bool freeze_ptrhash() {
+        if (frozen_.load(std::memory_order_acquire)) {
+            return use_ptrhash_;
+        }
+        const size_t n = entries_.size();
+        if (n == 0u) {
+            std::vector<IndexSlot>().swap(index_slots_);
+            ptr_hash_.Clear();
+            use_ptrhash_ = false;
+            frozen_.store(true, std::memory_order_release);
+            return true;
+        }
+
+        std::vector<uint64_t> hashes(n);
+        for (size_t i = 0u; i < n; ++i) {
+            hashes[i] = hasher_(entries_[i].key);
+        }
+
+        eng::algo::PtrHashIndex mph;
+        if (!mph.Build(hashes)) {
+            freeze();
+            return false;
+        }
+
+        // In-place cycle permutation into MPHF slot order (avoids default-ctor requirement).
+        std::vector<uint32_t> dest(n);
+        for (size_t i = 0u; i < n; ++i) {
+            dest[i] = mph.LookupSlot(hashes[i]);
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            while (dest[i] != static_cast<uint32_t>(i)) {
+                const uint32_t d = dest[i];
+                std::swap(entries_[i], entries_[d]);
+                std::swap(dest[i], dest[d]);
+            }
+        }
+
+        entries_.shrink_to_fit();
+        std::vector<IndexSlot>().swap(index_slots_);
+        ptr_hash_    = std::move(mph);
+        use_ptrhash_ = true;
+        frozen_.store(true, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] bool using_ptrhash() const noexcept {
+        return use_ptrhash_;
+    }
+
+    [[nodiscard]] size_t index_bytes() const noexcept {
+        return use_ptrhash_ ? ptr_hash_.SizeBytes() : (index_slots_.size() * sizeof(IndexSlot));
+    }
+
     [[nodiscard]] const ModT* get(const KeyT& key) const noexcept {
         return lookup_impl(key);
     }
 
-    // Zero-alloc transparent string_view lookup when KeyT is std::string.
     template <typename LookupT>
         requires (std::is_same_v<KeyT, std::string> && std::is_same_v<LookupT, std::string_view>)
     [[nodiscard]] const ModT* get(LookupT key) const noexcept {
@@ -428,18 +495,22 @@ public:
     [[nodiscard]] size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
 
-    // Single-threaded quiescent reset for mod reload or teardown.
+    // Must be called single-threaded during quiescent reload/teardown.
     void unfreeze_and_clear() noexcept {
         frozen_.store(false, std::memory_order_release);
+        use_ptrhash_ = false;
+        ptr_hash_.Clear();
         index_slots_.clear();
         entries_.clear();
     }
 
 private:
-    std::vector<Entry>     entries_{};
-    std::vector<IndexSlot> index_slots_{};
-    std::atomic<bool>      frozen_{false};
-    Hasher                 hasher_{};
+    std::vector<Entry>      entries_{};
+    std::vector<IndexSlot>  index_slots_{};
+    std::atomic<bool>       frozen_{false};
+    Hasher                  hasher_{};
+    eng::algo::PtrHashIndex ptr_hash_{};
+    bool                    use_ptrhash_{false};
 };
 
 } // namespace ckit::mod

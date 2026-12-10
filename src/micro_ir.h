@@ -69,8 +69,10 @@ enum MicroOpCode : uint8_t {
     MOP_JZ_MEM_I32_GE,
 };
 
-constexpr uint8_t MOP_FLAG_INVERT     = 1u;
-constexpr uint8_t MOP_FLAG_HAS_TARGET = 2u;
+constexpr uint8_t MOP_FLAG_INVERT          = 1u;
+constexpr uint8_t MOP_FLAG_HAS_TARGET      = 2u;
+constexpr uint8_t MOP_FLAG_NO_SAT_OVERFLOW = 4u;
+constexpr uint8_t MOP_FLAG_PURE_CALL       = 8u;
 
 constexpr bool IsBranchMicroOp(uint8_t op, uint8_t flags = 0u) noexcept {
     if ((flags & MOP_FLAG_HAS_TARGET) != 0u) return true;
@@ -94,6 +96,7 @@ struct MicroOp {
         void* direct_fn;
     };
 };
+static_assert(sizeof(MicroOp) == 24u, "MicroOp ABI size must remain 24 bytes");
 
 struct JitRuntime;
 using JitBlockFn = void(__fastcall*)(FlatTable* dst_tbl, FlatTable* rd_tbl,

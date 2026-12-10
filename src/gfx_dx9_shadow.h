@@ -128,12 +128,7 @@ inline void RestoreDataTableSlot(uintptr_t module_base, uintptr_t slot_rva, FnPt
     orig = nullptr;
 }
 
-// -----------------------------------------------------------------------------
-// TextureDescCache
-// Maps (wrapper, native_tex) -> TextureLevel0Desc to eliminate redundant
-// IDirect3DTexture9::GetLevelDesc(0) calls that contend on D3D9's device lock.
-// Fixed power-of-2 table with bounded linear probing (zero hot-path allocs).
-// -----------------------------------------------------------------------------
+// Maps (wrapper, native_tex) -> TextureLevel0Desc to avoid D3D9 device-lock GetLevelDesc(0) calls.
 struct TextureLevel0Desc {
     uint32_t width  = 0u;
     uint32_t height = 0u;
@@ -414,17 +409,7 @@ private:
     TextureDescCacheStats stats_{};
 };
 
-// -----------------------------------------------------------------------------
-// GfxUploadCoalescer
-// Stages dynamic RGBA/byte pixel upload requests keyed by `slot_ptr` (e.g.,
-// minimap, mapmode color texture, province map texture). Repeated writes to the
-// same `slot_ptr` before draw overwrite the staged buffer in-place, then
-// `flush(fn)` dispatches each dirty slot once in deterministic `slot_ptr` order.
-//
-// Threading contract: single-threaded (must be called on the D3D9 render/main
-// thread or under external synchronization). Re-entrant callbacks inside
-// `flush(fn)` (calling `clear()`, `evict_slot()`, or `stage()`) are safe.
-// -----------------------------------------------------------------------------
+// Single-threaded D3D9 pixel-upload coalescer keyed by slot_ptr; flushes in ascending slot_ptr order.
 struct GfxUploadRegion {
     uintptr_t            slot_ptr  = 0u;
     uint32_t             width     = 0u;
@@ -448,8 +433,6 @@ class GfxUploadCoalescer {
 public:
     GfxUploadCoalescer() = default;
 
-    // Stages pixel data for `slot_ptr`. Overwrites existing dirty buffer in-place
-    // (reusing allocated buffer capacity) and increments `coalesced_overwrites`.
     void stage(uintptr_t slot_ptr,
                const void* data,
                size_t byte_len,
@@ -503,13 +486,7 @@ public:
         stats_.bytes_staged += static_cast<uint64_t>(byte_len);
     }
 
-    // Dispatches every dirty slot exactly once in deterministic ascending `slot_ptr` order.
-    // Re-entrancy safe: moves dirty entries into a local batch before invoking `fn`, so
-    // `fn` may safely call `clear()`, `evict_slot()`, or `stage()` (e.g. on D3DERR_DEVICELOST).
-    // Accepts:
-    //   - fn(const GfxUploadRegion&)
-    //   - fn(uintptr_t slot_ptr, const uint8_t* data, size_t len, uint32_t width, uint32_t height, uint32_t row_pitch, uint32_t format)
-    //   - fn(uintptr_t slot_ptr, const uint8_t* data, size_t len)
+    // Re-entrancy safe: moves dirty entries to a local batch before invoking fn in ascending slot_ptr order.
     template <typename UploadFn>
     size_t flush(UploadFn&& fn) {
         if (dirty_count_ == 0u) {
@@ -576,7 +553,6 @@ public:
         }
     }
 
-    // Clears all staged buffers (call on D3D9 device reset or shutdown).
     void clear() noexcept {
         entries_.clear();
         dirty_count_ = 0u;

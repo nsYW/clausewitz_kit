@@ -145,24 +145,28 @@ public:
     class ReadGuard {
     public:
         ReadGuard() noexcept = default;
-        ReadGuard(const GeoSemiJoinIndex* owner, Snapshot* snap) noexcept
-            : owner_(owner), snap_(snap) {}
+        ReadGuard(const GeoSemiJoinIndex* owner, Snapshot* snap, size_t shard_idx = kInvalidShard) noexcept
+            : owner_(owner), snap_(snap), shard_idx_(shard_idx) {}
         ~ReadGuard() noexcept { Reset(); }
 
         ReadGuard(const ReadGuard&) = delete;
         ReadGuard& operator=(const ReadGuard&) = delete;
 
-        ReadGuard(ReadGuard&& o) noexcept : owner_(o.owner_), snap_(o.snap_) {
-            o.owner_ = nullptr;
-            o.snap_  = nullptr;
+        ReadGuard(ReadGuard&& o) noexcept
+            : owner_(o.owner_), snap_(o.snap_), shard_idx_(o.shard_idx_) {
+            o.owner_     = nullptr;
+            o.snap_      = nullptr;
+            o.shard_idx_ = kInvalidShard;
         }
         ReadGuard& operator=(ReadGuard&& o) noexcept {
             if (this != &o) {
                 Reset();
-                owner_   = o.owner_;
-                snap_    = o.snap_;
-                o.owner_ = nullptr;
-                o.snap_  = nullptr;
+                owner_       = o.owner_;
+                snap_        = o.snap_;
+                shard_idx_   = o.shard_idx_;
+                o.owner_     = nullptr;
+                o.snap_      = nullptr;
+                o.shard_idx_ = kInvalidShard;
             }
             return *this;
         }
@@ -173,33 +177,78 @@ public:
 
         void Reset() noexcept {
             if (owner_) {
-                owner_->EndRead();
-                owner_ = nullptr;
-                snap_  = nullptr;
+                if (shard_idx_ < kReaderShards) {
+                    owner_->EndReadOnShard(shard_idx_);
+                } else {
+                    owner_->EndRead();
+                }
+                owner_     = nullptr;
+                snap_      = nullptr;
+                shard_idx_ = kInvalidShard;
             }
         }
 
     private:
-        const GeoSemiJoinIndex* owner_ = nullptr;
-        Snapshot*               snap_  = nullptr;
+        const GeoSemiJoinIndex* owner_     = nullptr;
+        Snapshot*               snap_      = nullptr;
+        size_t                  shard_idx_ = kInvalidShard;
     };
 
 private:
-    std::atomic<Snapshot*>        cur_{nullptr};
-    mutable std::atomic<uint32_t> active_readers_{0};
-    SRWLOCK                       build_lock_ = SRWLOCK_INIT;
-    std::vector<Snapshot*>        retired_;
+    static constexpr size_t kReaderShards = 64u;
+    static constexpr size_t kInvalidShard = ~size_t(0u);
+
+    struct alignas(64) ReaderShard {
+        std::atomic<uint32_t> count{0u};
+    };
+
+    std::atomic<Snapshot*>         cur_{nullptr};
+    std::unique_ptr<ReaderShard[]> reader_shards_;
+    SRWLOCK                        build_lock_ = SRWLOCK_INIT;
+    std::vector<Snapshot*>         retired_;
+
+    static inline size_t CurrentThreadShard() noexcept {
+        uint32_t tid = static_cast<uint32_t>(GetCurrentThreadId());
+        tid ^= tid >> 16u;
+        tid *= 0x85EBCA6Bu;
+        tid ^= tid >> 13u;
+        return static_cast<size_t>(tid) & (kReaderShards - 1u);
+    }
+
+    size_t BeginReadOnShard() const noexcept {
+        const size_t idx = CurrentThreadShard();
+        if (reader_shards_) {
+            reader_shards_[idx].count.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return idx;
+    }
+
+    void EndReadOnShard(size_t idx) const noexcept {
+        if (reader_shards_ && idx < kReaderShards) {
+            reader_shards_[idx].count.fetch_sub(1u, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] bool HasNoActiveReaders() const noexcept {
+        if (!reader_shards_) return true;
+        for (size_t i = 0u; i < kReaderShards; ++i) {
+            if (reader_shards_[i].count.load(std::memory_order_acquire) != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     void DrainActiveReaders() const noexcept {
         FlushProcessWriteBuffers();
         for (uint32_t spin = 0; spin < 1024u; ++spin) {
-            if (active_readers_.load(std::memory_order_acquire) == 0u) return;
+            if (HasNoActiveReaders()) return;
 #if defined(_M_X64) || defined(__x86_64__)
             _mm_pause();
 #endif
         }
         for (uint32_t wait = 0; wait < 250u; ++wait) {
-            if (active_readers_.load(std::memory_order_acquire) == 0u) return;
+            if (HasNoActiveReaders()) return;
             if (wait < 16u) {
                 SwitchToThread();
             } else {
@@ -209,7 +258,7 @@ private:
     }
 
 public:
-    GeoSemiJoinIndex() = default;
+    GeoSemiJoinIndex() : reader_shards_(std::make_unique<ReaderShard[]>(kReaderShards)) {}
     GeoSemiJoinIndex(const GeoSemiJoinIndex&) = delete;
     GeoSemiJoinIndex& operator=(const GeoSemiJoinIndex&) = delete;
 
@@ -222,11 +271,11 @@ public:
     }
 
     void BeginRead() const noexcept {
-        active_readers_.fetch_add(1u, std::memory_order_acq_rel);
+        (void)BeginReadOnShard();
     }
 
     void EndRead() const noexcept {
-        active_readers_.fetch_sub(1u, std::memory_order_release);
+        EndReadOnShard(CurrentThreadShard());
     }
 
     template <typename BuildFn>
@@ -256,9 +305,9 @@ public:
         builder(*snap);
         cur_.store(snap, std::memory_order_seq_cst);
         if (cur) retired_.push_back(cur);
-        if (!retired_.empty() && active_readers_.load(std::memory_order_acquire) == 0u) {
+        if (!retired_.empty() && HasNoActiveReaders()) {
             FlushProcessWriteBuffers();
-            if (active_readers_.load(std::memory_order_acquire) == 0u) {
+            if (HasNoActiveReaders()) {
                 to_delete.swap(retired_);
             }
         }
@@ -269,22 +318,22 @@ public:
 
     template <typename BuildFn>
     ReadGuard AcquireOrBuild(uint64_t ses_ep, uintptr_t state_ptr, uintptr_t items_ptr, int32_t items_cnt, BuildFn&& builder) {
-        BeginRead();
+        size_t shard = BeginReadOnShard();
         Snapshot* cur = cur_.load(std::memory_order_acquire);
         if (cur && cur->ses_ep == ses_ep && cur->state_ptr == state_ptr &&
             cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
-            return ReadGuard(this, cur);
+            return ReadGuard(this, cur, shard);
         }
-        EndRead();
+        EndReadOnShard(shard);
         Snapshot* built = GetOrBuild(ses_ep, state_ptr, items_ptr, items_cnt, std::forward<BuildFn>(builder));
         if (!built) return ReadGuard();
-        BeginRead();
+        shard = BeginReadOnShard();
         Snapshot* latest = cur_.load(std::memory_order_acquire);
         if (!latest) {
-            EndRead();
+            EndReadOnShard(shard);
             return ReadGuard();
         }
-        return ReadGuard(this, latest);
+        return ReadGuard(this, latest, shard);
     }
 
     void Reset(bool process_terminating = false) noexcept {
@@ -298,7 +347,7 @@ public:
         if (cur) retired_.push_back(cur);
         DrainActiveReaders();
         FlushProcessWriteBuffers();
-        if (active_readers_.load(std::memory_order_acquire) == 0u) {
+        if (HasNoActiveReaders()) {
             to_delete.swap(retired_);
         }
         ReleaseSRWLockExclusive(&build_lock_);

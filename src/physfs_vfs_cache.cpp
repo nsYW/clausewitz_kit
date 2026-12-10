@@ -46,6 +46,7 @@ using FnGetFileAttributesExW = BOOL(WINAPI*)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LP
 
 std::atomic<FnGetFileAttributesExW> g_orig_get_file_attr_ex_w{nullptr};
 std::atomic<PhysfsVfsCache*>        g_iat_vfs_cache{nullptr};
+std::atomic<bool>                   g_iat_startup_done{true};
 std::atomic<ULONGLONG>              g_iat_install_tick_ms{0};
 std::atomic<uint32_t>               g_iat_active_calls{0};
 SRWLOCK                             g_iat_install_lock = SRWLOCK_INIT;
@@ -53,6 +54,7 @@ constexpr ULONGLONG                 kStartupAutoReclaimMs = 180000ULL;
 
 using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 std::atomic<PhysfsVfsCache*>        g_seq_cache{nullptr};
+std::atomic<bool>                   g_seq_startup_done{true};
 std::atomic<FnCreateFileW>          g_orig_create_file_w{nullptr};
 std::atomic<StartupReadObserverFn>  g_startup_read_observer{nullptr};
 std::atomic<uint32_t>               g_seq_active_calls{0};
@@ -60,6 +62,7 @@ SRWLOCK                             g_seq_install_lock = SRWLOCK_INIT;
 
 using FnFindFirstFileW = HANDLE(WINAPI*)(LPCWSTR, LPWIN32_FIND_DATAW);
 std::atomic<PhysfsVfsCache*>        g_ff_cache{nullptr};
+std::atomic<bool>                   g_ff_startup_done{true};
 std::atomic<FnFindFirstFileW>       g_orig_find_first_file_w{nullptr};
 std::atomic<uint32_t>               g_ff_active_calls{0};
 SRWLOCK                             g_ff_install_lock = SRWLOCK_INIT;
@@ -184,19 +187,132 @@ bool HasPathSeg(const char* norm, size_t nlen, const char* seg) {
     return false;
 }
 
-bool IsAllowedUserSubdir(const char* sub) {
-    static constexpr const char* kRoSubdirs[] = {
-        "mod\\", "common\\", "interface\\", "history\\", "events\\",
-        "decisions\\", "missions\\", "localisation\\",
-        "music\\", "sound\\", "dlc\\", "tutorial\\",
-        "customizable_localization\\", "scripted_effects\\", "scripted_triggers\\",
-        "hints\\", "loadingscreens\\"
-    };
-    for (const char* prefix : kRoSubdirs) {
-        size_t plen_k = std::strlen(prefix);
-        if (std::strncmp(sub, prefix, plen_k) == 0) return true;
+inline bool IsDeniedSegmentFast(const char* seg, size_t len) noexcept {
+    if (len == 0u) return false;
+    switch (seg[0]) {
+        case '.':
+            return (len == 1u) || (len >= 2u && seg[1] == '.');
+        case 'c':
+            return (len == 5u && std::memcmp(seg, "cache", 5u) == 0) ||
+                   (len == 7u && std::memcmp(seg, "crashes", 7u) == 0);
+        case 'd':
+            return (len == 5u && std::memcmp(seg, "dumps", 5u) == 0);
+        case 'f':
+            return (len == 5u && std::memcmp(seg, "fonts", 5u) == 0);
+        case 'l':
+            return (len == 4u && std::memcmp(seg, "logs", 4u) == 0);
+        case 'p':
+            return (len == 7u  && std::memcmp(seg, "plugins", 7u) == 0) ||
+                   (len == 8u  && std::memcmp(seg, "playsets", 8u) == 0) ||
+                   (len == 16u && std::memcmp(seg, "pops_filestorage", 16u) == 0) ||
+                   (len == 17u && std::memcmp(seg, "pdx_online_assets", 17u) == 0);
+        case 's':
+            return (len == 10u && std::memcmp(seg, "save games", 10u) == 0) ||
+                   (len == 11u && (std::memcmp(seg, "shadercache", 11u) == 0 ||
+                                   std::memcmp(seg, "screenshots", 11u) == 0)) ||
+                   (len == 12u && std::memcmp(seg, "shader_cache", 12u) == 0);
+        default:
+            return false;
+    }
+}
+
+inline bool ContainsDeniedKeywordSinglePass(const char* s, size_t len) noexcept {
+    // Single-pass scan for non-extension denied substrings:
+    // "flagfiles"(9), "settings.txt"(12), "dlc_load.json"(13), "continue_game.json"(18),
+    // "pdx_settings"(12), "dlc_signature"(13), "shader_cache"(12), "playsets"(8).
+    if (len < 8u) return false;
+    for (size_t i = 0u; i + 8u <= len; ++i) {
+        const size_t rem = len - i;
+        switch (s[i]) {
+            case 'p':
+                if (std::memcmp(s + i, "playsets", 8u) == 0) return true;
+                if (rem >= 12u && std::memcmp(s + i, "pdx_settings", 12u) == 0) return true;
+                break;
+            case 'f':
+                if (rem >= 9u && std::memcmp(s + i, "flagfiles", 9u) == 0) return true;
+                break;
+            case 's':
+                if (rem >= 12u && (std::memcmp(s + i, "settings.txt", 12u) == 0 ||
+                                   std::memcmp(s + i, "shader_cache", 12u) == 0)) return true;
+                break;
+            case 'd':
+                if (rem >= 13u && (std::memcmp(s + i, "dlc_load.json", 13u) == 0 ||
+                                   std::memcmp(s + i, "dlc_signature", 13u) == 0)) return true;
+                break;
+            case 'c':
+                if (rem >= 18u && std::memcmp(s + i, "continue_game.json", 18u) == 0) return true;
+                break;
+            default:
+                break;
+        }
     }
     return false;
+}
+
+inline bool IsDeniedExtensionFast(const char* ext, size_t elen, bool allow_readonly_dds) noexcept {
+    switch (elen) {
+        case 2u:
+            return ext[0] == 'v' && ext[1] == '3';
+        case 3u:
+            switch (ext[0]) {
+                case 'c': return (ext[1] == 's' && ext[2] == 'o') || (ext[1] == 'k' && ext[2] == '3');
+                case 'd': return !allow_readonly_dds && ext[1] == 'd' && ext[2] == 's';
+                case 'e': return ext[1] == 'u' && (ext[2] == '4' || ext[2] == '5');
+                case 'f': return (ext[1] == 'n' && ext[2] == 't') || (ext[1] == 'x' && ext[2] == 'c');
+                case 'l': return ext[1] == 'o' && ext[2] == 'g';
+                case 'o': return ext[1] == 't' && ext[2] == 'f';
+                case 's': return (ext[1] == 'p' && ext[2] == 'v') || (ext[1] == 'a' && ext[2] == 'v');
+                case 't': return (ext[1] == 't' && ext[2] == 'f') || (ext[1] == 'm' && ext[2] == 'p');
+                default:  return false;
+            }
+        case 4u:
+            switch (ext[0]) {
+                case 'd': return std::memcmp(ext, "dxbc", 4u) == 0;
+                case 'h': return std::memcmp(ext, "hoi4", 4u) == 0;
+                case 'j': return std::memcmp(ext, "json", 4u) == 0;
+                case 'r': return std::memcmp(ext, "rome", 4u) == 0;
+                default:  return false;
+            }
+        case 5u:
+            return ext[0] == 'c' && std::memcmp(ext, "cache", 5u) == 0;
+        case 6u:
+            return ext[0] == 's' && std::memcmp(ext, "sqlite", 6u) == 0;
+        default:
+            return false;
+    }
+}
+
+bool IsAllowedUserSubdir(const char* sub) noexcept {
+    switch (sub[0]) {
+        case 'c':
+            return std::strncmp(sub, "common\\", 7u) == 0 ||
+                   std::strncmp(sub, "customizable_localization\\", 26u) == 0;
+        case 'd':
+            return std::strncmp(sub, "decisions\\", 10u) == 0 ||
+                   std::strncmp(sub, "dlc\\", 4u) == 0;
+        case 'e':
+            return std::strncmp(sub, "events\\", 7u) == 0;
+        case 'h':
+            return std::strncmp(sub, "history\\", 8u) == 0 ||
+                   std::strncmp(sub, "hints\\", 6u) == 0;
+        case 'i':
+            return std::strncmp(sub, "interface\\", 10u) == 0;
+        case 'l':
+            return std::strncmp(sub, "localisation\\", 13u) == 0 ||
+                   std::strncmp(sub, "loadingscreens\\", 15u) == 0;
+        case 'm':
+            return std::strncmp(sub, "mod\\", 4u) == 0 ||
+                   std::strncmp(sub, "missions\\", 9u) == 0 ||
+                   std::strncmp(sub, "music\\", 6u) == 0;
+        case 's':
+            return std::strncmp(sub, "sound\\", 6u) == 0 ||
+                   std::strncmp(sub, "scripted_effects\\", 17u) == 0 ||
+                   std::strncmp(sub, "scripted_triggers\\", 18u) == 0;
+        case 't':
+            return std::strncmp(sub, "tutorial\\", 9u) == 0;
+        default:
+            return false;
+    }
 }
 
 inline int64_t FastFileTimeToUnix(const FILETIME& ft, FallbackFileTimeFn fallback_fn) {
@@ -324,12 +440,14 @@ struct PhysfsVfsCache::Impl {
                                   std::string_view& out_parent_orig,
                                   std::string_view& out_base_lower) {
         if (!fname) return false;
-        size_t nlen = 0;
+        size_t nlen = 0u;
+        size_t last_sep_pos = 0u;
+        size_t last_dot_pos = 0u;
         bool prev_sep = false;
         for (const char* p = fname; *p; ++p) {
             uint8_t c = static_cast<uint8_t>(*p);
             if (c >= 0x80u || c < 0x20u) return false;
-            if (c == '*' || c == '?') return false;
+            if (c == '*' || c == '?' || c == '~') return false;
             if (c == ':' && nlen != 1u) return false;
             uint8_t lc = c;
             if (c == '/' || c == '\\') {
@@ -337,9 +455,11 @@ struct PhysfsVfsCache::Impl {
                 c = '\\';
                 lc = '\\';
                 prev_sep = true;
+                last_sep_pos = nlen;
             } else {
                 prev_sep = false;
                 if (lc >= 'A' && lc <= 'Z') lc = static_cast<uint8_t>(lc + 32);
+                else if (lc == '.') last_dot_pos = nlen;
             }
             if (nlen >= 1000u) return false;
             orig[nlen] = static_cast<char>(c);
@@ -352,34 +472,41 @@ struct PhysfsVfsCache::Impl {
         norm[nlen] = '\0';
         orig[nlen] = '\0';
 
-        if (std::strstr(norm, "\\..") || std::strstr(norm, "\\.\\") || std::strchr(norm, '~')) return false;
-
-        static constexpr const char* kDenySegs[] = {
-            "logs", "save games", "shadercache", "shader_cache", "dumps", "screenshots",
-            "map\\cache", "cache", "fonts", "gfx\\fonts", "gui\\fonts", "plugins",
-            "pdx_online_assets", "crashes", "pops_filestorage", "playsets"
-        };
-        for (const char* seg : kDenySegs) {
-            if (HasPathSeg(norm, nlen, seg)) return false;
+        // Recompute last_sep_pos if trailing slashes were trimmed.
+        if (last_sep_pos >= nlen) {
+            const char* ls = std::strrchr(norm, '\\');
+            if (!ls || ls <= norm + 2) return false;
+            last_sep_pos = static_cast<size_t>(ls - norm);
         }
+        if (last_sep_pos <= 2u) return false;
+
+        const size_t plen = last_sep_pos;
+        const char*  bptr = norm + last_sep_pos + 1u;
+        const size_t blen = nlen - plen - 1u;
+        if (blen == 0u || bptr[blen - 1u] == '.' || bptr[blen - 1u] == ' ') return false;
+
+        // O(1) suffix-extension switch via last_dot_pos on basename.
+        if (last_dot_pos > last_sep_pos && last_dot_pos + 1u < nlen) {
+            const char*  ext  = norm + last_dot_pos + 1u;
+            const size_t elen = nlen - (last_dot_pos + 1u);
+            if (IsDeniedExtensionFast(ext, elen, policy.allow_readonly_dds)) {
+                return false;
+            }
+        }
+
+        // Single-pass segment scan using first-char prefix table (replaces ~40 HasPathSeg/strstr calls).
+        size_t seg_start = 3u;
+        while (seg_start < nlen) {
+            size_t seg_end = seg_start;
+            while (seg_end < nlen && norm[seg_end] != '\\') ++seg_end;
+            const size_t slen = seg_end - seg_start;
+            if (IsDeniedSegmentFast(norm + seg_start, slen)) return false;
+            seg_start = seg_end + 1u;
+        }
+        if (ContainsDeniedKeywordSinglePass(norm + 3u, nlen - 3u)) return false;
+
         for (const auto& seg : policy.extra_deny_segments) {
             if (!seg.empty() && HasPathSeg(norm, nlen, seg.c_str())) return false;
-        }
-        if (std::strstr(norm, "flagfiles") || std::strstr(norm, "settings.txt") ||
-            std::strstr(norm, "dlc_load.json") || std::strstr(norm, "continue_game.json") ||
-            std::strstr(norm, "pdx_settings") || std::strstr(norm, "dlc_signature") ||
-            std::strstr(norm, "shader_cache") || std::strstr(norm, "playsets") ||
-            std::strstr(norm, ".fnt") || std::strstr(norm, ".ttf") ||
-            std::strstr(norm, ".otf") || (!policy.allow_readonly_dds && std::strstr(norm, ".dds")) ||
-            std::strstr(norm, ".cso") || std::strstr(norm, ".fxc") ||
-            std::strstr(norm, ".spv") || std::strstr(norm, ".log") ||
-            std::strstr(norm, ".json") || std::strstr(norm, ".sqlite") ||
-            std::strstr(norm, ".dxbc") || std::strstr(norm, ".cache") ||
-            std::strstr(norm, ".tmp") || std::strstr(norm, ".sav") ||
-            std::strstr(norm, ".hoi4") || std::strstr(norm, ".eu4") ||
-            std::strstr(norm, ".ck3") || std::strstr(norm, ".v3") ||
-            std::strstr(norm, ".eu5") || std::strstr(norm, ".rome")) {
-            return false;
         }
         for (const auto& sub : policy.extra_deny_substrings) {
             if (!sub.empty() && std::strstr(norm, sub.c_str())) return false;
@@ -410,13 +537,6 @@ struct PhysfsVfsCache::Impl {
             }
         }
         if (!allowed) return false;
-
-        const char* last_sep = std::strrchr(norm, '\\');
-        if (!last_sep || last_sep <= norm + 2) return false;
-        size_t plen = static_cast<size_t>(last_sep - norm);
-        const char* bptr = last_sep + 1;
-        size_t blen = nlen - plen - 1;
-        if (blen == 0u || bptr[blen - 1] == '.' || bptr[blen - 1] == ' ') return false;
 
         out_parent_lower = std::string_view(norm, plen);
         out_parent_orig  = std::string_view(orig, plen);
@@ -585,14 +705,21 @@ PhysfsVfsCache::~PhysfsVfsCache() {
     const bool was_attached = g_iat_vfs_cache.compare_exchange_strong(
         expected, nullptr, std::memory_order_seq_cst, std::memory_order_acquire);
     if (was_attached) {
+        g_iat_startup_done.store(true, std::memory_order_release);
         g_iat_install_tick_ms.store(0u, std::memory_order_release);
     }
     PhysfsVfsCache* expected_seq = this;
     const bool was_seq_attached = g_seq_cache.compare_exchange_strong(
         expected_seq, nullptr, std::memory_order_seq_cst, std::memory_order_acquire);
+    if (was_seq_attached) {
+        g_seq_startup_done.store(true, std::memory_order_release);
+    }
     PhysfsVfsCache* expected_ff = this;
     const bool was_ff_attached = g_ff_cache.compare_exchange_strong(
         expected_ff, nullptr, std::memory_order_seq_cst, std::memory_order_acquire);
+    if (was_ff_attached) {
+        g_ff_startup_done.store(true, std::memory_order_release);
+    }
     if (was_attached || g_orig_get_file_attr_ex_w.load(std::memory_order_acquire) != nullptr) {
         DrainActiveIatCalls();
     }
@@ -627,6 +754,15 @@ void PhysfsVfsCache::Configure(const VfsPathPolicy& policy) {
     impl_->owned_policies.push_back(std::move(next_pol));
     impl_->active_policy.store(raw, std::memory_order_release);
     startup_done_.store(false, std::memory_order_release);
+    if (g_iat_vfs_cache.load(std::memory_order_acquire) == this) {
+        g_iat_startup_done.store(false, std::memory_order_release);
+    }
+    if (g_seq_cache.load(std::memory_order_acquire) == this) {
+        g_seq_startup_done.store(false, std::memory_order_release);
+    }
+    if (g_ff_cache.load(std::memory_order_acquire) == this) {
+        g_ff_startup_done.store(false, std::memory_order_release);
+    }
     ReleaseSRWLockExclusive(&impl_->config_lock);
 }
 
@@ -815,11 +951,29 @@ void PhysfsVfsCache::InvalidateAll() {
 }
 
 void PhysfsVfsCache::ReclaimAfterStartup() {
+    if (g_iat_vfs_cache.load(std::memory_order_acquire) == this) {
+        g_iat_startup_done.store(true, std::memory_order_release);
+    }
+    if (g_seq_cache.load(std::memory_order_acquire) == this) {
+        g_seq_startup_done.store(true, std::memory_order_release);
+    }
+    if (g_ff_cache.load(std::memory_order_acquire) == this) {
+        g_ff_startup_done.store(true, std::memory_order_release);
+    }
     if (startup_done_.exchange(true, std::memory_order_acq_rel)) return;
     impl_->ClearAllShards(dirs_cached_);
 }
 
 void PhysfsVfsCache::ReclaimNow() {
+    if (g_iat_vfs_cache.load(std::memory_order_acquire) == this) {
+        g_iat_startup_done.store(true, std::memory_order_release);
+    }
+    if (g_seq_cache.load(std::memory_order_acquire) == this) {
+        g_seq_startup_done.store(true, std::memory_order_release);
+    }
+    if (g_ff_cache.load(std::memory_order_acquire) == this) {
+        g_ff_startup_done.store(true, std::memory_order_release);
+    }
     startup_done_.store(true, std::memory_order_release);
     impl_->ClearAllShards(dirs_cached_);
 }
@@ -847,6 +1001,14 @@ BOOL WINAPI DetourGetFileAttributesExW(LPCWSTR lpFileName,
             }
         }
     }
+    // Zero-RMW steady-state bypass BEFORE ActiveIatCallGuard atomic fetch_add/sub.
+    if (g_iat_startup_done.load(std::memory_order_acquire) ||
+        g_iat_vfs_cache.load(std::memory_order_acquire) == nullptr) {
+        const FnGetFileAttributesExW orig_fn = g_orig_get_file_attr_ex_w.load(std::memory_order_acquire);
+        return orig_fn
+                   ? orig_fn(lpFileName, fInfoLevelId, lpFileInformation)
+                   : FALSE;
+    }
     {
         ActiveIatCallGuard guard;
         PhysfsVfsCache* cache = g_iat_vfs_cache.load(std::memory_order_acquire);
@@ -870,6 +1032,8 @@ BOOL WINAPI DetourGetFileAttributesExW(LPCWSTR lpFileName,
                     }
                 }
             }
+        } else if (cache && cache->IsStartupDone()) {
+            g_iat_startup_done.store(true, std::memory_order_release);
         }
     }
     const FnGetFileAttributesExW orig_fn = g_orig_get_file_attr_ex_w.load(std::memory_order_acquire);
@@ -1109,6 +1273,7 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
 
     AcquireSRWLockExclusive(&g_iat_install_lock);
     PhysfsVfsCache* const prev_cache = g_iat_vfs_cache.exchange(cache, std::memory_order_acq_rel);
+    const bool prev_done = g_iat_startup_done.exchange(cache->IsStartupDone(), std::memory_order_acq_rel);
     const ULONGLONG prev_tick = g_iat_install_tick_ms.exchange(GetTickCount64(), std::memory_order_acq_rel);
 
     if (g_orig_get_file_attr_ex_w.load(std::memory_order_acquire) != nullptr) {
@@ -1121,6 +1286,7 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
     if (!slot || !perf_hook::SafeReadBytes(slot, &pre_orig, sizeof(pre_orig)) || !pre_orig ||
         pre_orig == reinterpret_cast<void*>(&DetourGetFileAttributesExW)) {
         g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_startup_done.store(prev_done, std::memory_order_release);
         g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_iat_install_lock);
         return false;
@@ -1134,6 +1300,7 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
         (ti.kind == eng::compat::OwnerKind::ForeignModule && !IsTrustedSystemFileApiModule(ti.owner_mod));
     if (unsafe_target) {
         g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_startup_done.store(prev_done, std::memory_order_release);
         g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_iat_install_lock);
         return false;
@@ -1150,6 +1317,7 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
                                    &orig, pinned_permanent)) {
         g_orig_get_file_attr_ex_w.store(nullptr, std::memory_order_release);
         g_iat_vfs_cache.store(prev_cache, std::memory_order_release);
+        g_iat_startup_done.store(prev_done, std::memory_order_release);
         g_iat_install_tick_ms.store(prev_tick, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_iat_install_lock);
         return false;
@@ -1163,6 +1331,7 @@ bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
 }
 
 void DetachStartupFileAttrCacheIat() noexcept {
+    g_iat_startup_done.store(true, std::memory_order_release);
     g_iat_vfs_cache.store(nullptr, std::memory_order_seq_cst);
     g_iat_install_tick_ms.store(0u, std::memory_order_release);
     DrainActiveIatCalls();
@@ -1194,6 +1363,14 @@ HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
                 bar();
             }
         }
+    }
+    // Zero-RMW steady-state bypass BEFORE ActiveSeqCallGuard atomic fetch_add/sub.
+    if (g_seq_startup_done.load(std::memory_order_acquire) ||
+        g_seq_cache.load(std::memory_order_acquire) == nullptr) {
+        const FnCreateFileW orig = g_orig_create_file_w.load(std::memory_order_acquire);
+        return orig ? orig(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+                           dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
+                    : INVALID_HANDLE_VALUE;
     }
     bool notify_observer = false;
     {
@@ -1228,6 +1405,8 @@ HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
                     cache->InvalidatePathW(lpFileName);
                 }
             }
+        } else if (cache && cache->IsStartupDone()) {
+            g_seq_startup_done.store(true, std::memory_order_release);
         }
     }
 
@@ -1256,6 +1435,7 @@ bool InstallStartupSeqReadHintIat(uintptr_t host_base,
 
     AcquireSRWLockExclusive(&g_seq_install_lock);
     PhysfsVfsCache* prev_cache = g_seq_cache.exchange(cache, std::memory_order_acq_rel);
+    const bool prev_done = g_seq_startup_done.exchange(cache->IsStartupDone(), std::memory_order_acq_rel);
     if (g_orig_create_file_w.load(std::memory_order_acquire) != nullptr) {
         ReleaseSRWLockExclusive(&g_seq_install_lock);
         return true;
@@ -1266,6 +1446,7 @@ bool InstallStartupSeqReadHintIat(uintptr_t host_base,
     if (!slot || !perf_hook::SafeReadBytes(slot, &pre_orig, sizeof(pre_orig)) || !pre_orig ||
         pre_orig == reinterpret_cast<void*>(&DetourCreateFileWSeqHint)) {
         g_seq_cache.store(prev_cache, std::memory_order_release);
+        g_seq_startup_done.store(prev_done, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_seq_install_lock);
         return false;
     }
@@ -1278,6 +1459,7 @@ bool InstallStartupSeqReadHintIat(uintptr_t host_base,
                                    &orig, pinned_permanent)) {
         g_orig_create_file_w.store(nullptr, std::memory_order_release);
         g_seq_cache.store(prev_cache, std::memory_order_release);
+        g_seq_startup_done.store(prev_done, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_seq_install_lock);
         return false;
     }
@@ -1294,6 +1476,7 @@ void SetStartupReadObserver(StartupReadObserverFn cb) noexcept {
 
 void DetachStartupSeqReadHintIat() noexcept {
     g_startup_read_observer.store(nullptr, std::memory_order_release);
+    g_seq_startup_done.store(true, std::memory_order_release);
     g_seq_cache.store(nullptr, std::memory_order_seq_cst);
     DrainActiveSeqCalls();
 }
@@ -1319,6 +1502,12 @@ HANDLE WINAPI DetourFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFind
             }
         }
     }
+    // Zero-RMW steady-state bypass BEFORE ActiveFfCallGuard atomic fetch_add/sub.
+    if (g_ff_startup_done.load(std::memory_order_acquire) ||
+        g_ff_cache.load(std::memory_order_acquire) == nullptr) {
+        const FnFindFirstFileW orig = g_orig_find_first_file_w.load(std::memory_order_acquire);
+        return orig ? orig(lpFileName, lpFindFileData) : INVALID_HANDLE_VALUE;
+    }
     bool upgrade_ex = false;
     {
         ActiveFfCallGuard guard;
@@ -1331,6 +1520,8 @@ HANDLE WINAPI DetourFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFind
             }
             cache->RecordFindFirstUpgraded();
             upgrade_ex = true;
+        } else if (cache && cache->IsStartupDone()) {
+            g_ff_startup_done.store(true, std::memory_order_release);
         }
     }
     if (upgrade_ex) {
@@ -1358,6 +1549,7 @@ bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
 
     AcquireSRWLockExclusive(&g_ff_install_lock);
     PhysfsVfsCache* prev_cache = g_ff_cache.exchange(cache, std::memory_order_acq_rel);
+    const bool prev_done = g_ff_startup_done.exchange(cache->IsStartupDone(), std::memory_order_acq_rel);
     if (g_orig_find_first_file_w.load(std::memory_order_acquire) != nullptr) {
         ReleaseSRWLockExclusive(&g_ff_install_lock);
         return true;
@@ -1368,6 +1560,7 @@ bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
     if (!slot || !perf_hook::SafeReadBytes(slot, &pre_orig, sizeof(pre_orig)) || !pre_orig ||
         pre_orig == reinterpret_cast<void*>(&DetourFindFirstFileW)) {
         g_ff_cache.store(prev_cache, std::memory_order_release);
+        g_ff_startup_done.store(prev_done, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_ff_install_lock);
         return false;
     }
@@ -1380,6 +1573,7 @@ bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
                                    &orig, pinned_permanent)) {
         g_orig_find_first_file_w.store(nullptr, std::memory_order_release);
         g_ff_cache.store(prev_cache, std::memory_order_release);
+        g_ff_startup_done.store(prev_done, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_ff_install_lock);
         return false;
     }
@@ -1391,6 +1585,7 @@ bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
 }
 
 void DetachStartupFindFirstAccelIat() noexcept {
+    g_ff_startup_done.store(true, std::memory_order_release);
     g_ff_cache.store(nullptr, std::memory_order_seq_cst);
     DrainActiveFfCalls();
 }

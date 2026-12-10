@@ -48,7 +48,7 @@ struct SubsystemSpec {
     const uint16_t* req_offs                  = nullptr;
     size_t          req_off_count             = 0;
     ExtraCheckFn    extra_check               = nullptr;
-    // Tail-appended Wave 1/2/3 & Prologue Safety Gate fields (preserves aggregate-init ABI):
+    // Tail-appended tier & Prologue Safety Gate fields (preserves aggregate-init ABI):
     uint8_t         wave_tier                 = 2u;
     const uint16_t* req_inline_hook_syms      = nullptr;
     size_t          req_inline_hook_sym_count = 0u;

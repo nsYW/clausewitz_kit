@@ -134,7 +134,7 @@ struct SigTableView {
     const SuffixStrDesc*   suffix_str_descs   = nullptr; size_t suffix_str_count = 0;
     const RipXrefDesc*     late_rip_xref_descs = nullptr; size_t late_rip_xref_count = 0;
 
-    // Appended v3 Stage-A self-healing extensions (strictly after late_rip_xref_count):
+    // Appended self-healing extensions (kept after late_rip_xref_count for aggregate-init ABI):
     const IatThunkDesc*      iat_thunk_descs  = nullptr; size_t iat_thunk_count  = 0;
     const VtableSiblingDesc* vtable_sib_descs = nullptr; size_t vtable_sib_count = 0;
     const AffineOffsetDesc*  affine_off_descs = nullptr; size_t affine_off_count = 0;

@@ -1,10 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: ABI-Safe Legacy zlib 1.2.x -> SIMD zlib-ng v2.2.x Drop-In Bridge
-// Intercepts legacy scalar zlib 1.2.8 calls in Paradox Clausewitz binaries and
-// routes them through AVX2/AVX-512/VPCLMULQDQ zlib-ng while maintaining 100%
-// RFC-1950/1951/1952 bit-compatibility and magic-tagged passthrough safety.
-// -----------------------------------------------------------------------------
+// ABI-safe legacy zlib 1.2.x -> zlib-ng bridge with magic-tagged passthrough.
 
 #include <cstddef>
 #include <cstdint>
@@ -51,13 +46,10 @@ struct ZlibBridgeConfig {
     bool    enable_inflate = true;
     bool    enable_crc32   = true;
     bool    enable_adler32 = true;
-    // Optional level cap for deflate (0 = honor caller level verbatim; e.g. 3 or 4 caps slow level 6/9).
+    // Optional deflate level cap (0 = honor caller level verbatim).
     int32_t deflate_level_cap = 0;
-    // Safety guard: when true, refuse to hook the inflate group unless `addrs.inflate_reset`
-    // is ALSO provided and successfully hooked. Multi-chunk decoders (e.g. libpng reading
-    // multi-IDAT PNGs) call inflateReset() between chunks; hooking inflateInit_/inflateInit2_
-    // without inflateReset() lets legacy inflateReset() dereference ZngBridgeState* as a
-    // legacy zlib 1.2.x internal_state* and crash. Default false for backwards compatibility.
+    // When true, refuse hooking inflate unless inflate_reset is also hooked (multi-IDAT PNGs
+    // call inflateReset; unhooked legacy inflateReset crashes on ZngBridgeState*).
     bool    require_inflate_reset = false;
 };
 
@@ -71,15 +63,12 @@ struct ZlibBridgeStats {
     bool     adler32_active    = false;
 };
 
-// Installs detour hooks on the resolved legacy zlib 1.2.x entry points.
-// Requires full deflate group (init2+deflate+end) to enable deflate, and inflate group
-// (init2+inflate+end) to enable inflate, so state lifetimes are always matched.
+// Requires full deflate (init2+deflate+end) or inflate (init2+inflate+end) group so lifetimes match.
 uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs,
                                   const ZlibBridgeConfig& cfg = ZlibBridgeConfig{});
 
 ZlibBridgeStats GetZlibBridgeStats() noexcept;
 
-// Direct bridge entrypoints (also exposed for offline unit testing).
 int      BridgeDeflateInit2(LegacyZStream* strm, int level, int method, int windowBits,
                             int memLevel, int strategy, const char* version, int stream_size);
 int      BridgeDeflate(LegacyZStream* strm, int flush);

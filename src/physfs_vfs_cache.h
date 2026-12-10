@@ -47,23 +47,15 @@ public:
                  bool& out_is_neg,
                  uint32_t& out_win_err);
 
-    // Lossless Win32 attribute lookup: populates WIN32_FILE_ATTRIBUTE_DATA directly with
-    // raw CachedFileEntry DWORD attributes and 100ns FILETIME values.
-    // Returns true if answered from cache (out_win_err == 0 on hit, non-zero Win32 error on negative hit).
-    // Returns false on cache miss / bypass (caller should pass through to OS).
+    // Populates WIN32_FILE_ATTRIBUTE_DATA from cache; returns false on miss/bypass.
     bool TryGetFileAttributesEx(const char* fname,
                                 void* out_win32_attr_data,
                                 uint32_t& out_win_err);
 
-    // Phase-0 read-only negative open filter: returns true ONLY when `wfname` is inside
-    // an allowed immutable asset root and is definitively absent from the directory snapshot
-    // (sets `out_win_err` to ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND).
-    // Returns false for existing files, uncacheable/mutable/non-ASCII paths, or post-startup.
+    // Negative open filter: true only when wfname is under an immutable root and absent.
     bool TryNegativeOpenW(const wchar_t* wfname, uint32_t& out_win_err);
 
-    // Phase-0 negative directory enumeration filter for FindFirstFileW("dir\\*"):
-    // returns true ONLY when the target directory is inside an allowed immutable asset root
-    // and is definitively absent (via direct cache or ancestor negative-pruning).
+    // Negative dir-enum filter for FindFirstFileW("dir\\*"): true only when definitively absent.
     bool TryNegativeDirEnumW(const wchar_t* wpattern, uint32_t& out_win_err);
 
     void InvalidatePath(const char* fname);
@@ -97,8 +89,7 @@ private:
     std::atomic<uint64_t> findfirst_upgraded_{0};
 };
 
-// Resolved PhysFS PE export pointers (handles both MSVC C++ mangled exports
-// and plain C export names).
+// Resolved PhysFS PE exports (MSVC mangled and plain C names).
 struct PhysfsExports {
     void* set_buffer    = nullptr;
     void* open_read     = nullptr;
@@ -129,20 +120,14 @@ bool ResolvePhysfsExports(uintptr_t host_base, PhysfsExports& out) noexcept;
 bool ResolvePhysfsExportsEx(uintptr_t host_base, PhysfsExportsEx& out) noexcept;
 bool CallPhysfsFreezeConfig(const PhysfsExportsEx& ex, bool freeze, bool* out_prev = nullptr) noexcept;
 
-// Zero-signature Phase 0 startup stat cache via KERNEL32.dll!GetFileAttributesExW IAT hook.
-// Automatically passes through once cache->ReclaimAfterStartup() is called.
+// Startup stat cache via KERNEL32!GetFileAttributesExW IAT; passes through after ReclaimAfterStartup().
 bool InstallStartupFileAttrCacheIat(uintptr_t host_base,
                                     PhysfsVfsCache* cache,
                                     bool pinned_permanent = true);
 
-// Detaches the active PhysfsVfsCache from the GetFileAttributesExW IAT detour so all
-// subsequent calls pass straight through to the original Win32 API.
 void DetachStartupFileAttrCacheIat() noexcept;
 
-// Phase 0 read-only sequential-scan hint + O(1) negative open filter via KERNEL32.dll!CreateFileW IAT.
-// Short-circuits definitive negative OPEN_EXISTING read-only probes in RAM without kernel traps,
-// adds FILE_FLAG_SEQUENTIAL_SCAN on real opens, and notifies the optional StartupReadObserverFn
-// only after CreateFileW succeeds. Becomes a 1-branch passthrough after ReclaimAfterStartup().
+// Startup sequential-scan hint + negative open filter via KERNEL32!CreateFileW IAT.
 bool InstallStartupSeqReadHintIat(uintptr_t host_base,
                                   PhysfsVfsCache* cache,
                                   bool pinned_permanent = true);
@@ -152,17 +137,14 @@ void SetStartupReadObserver(StartupReadObserverFn cb) noexcept;
 
 void DetachStartupSeqReadHintIat() noexcept;
 
-// Phase 0 FindFirstFileW accelerator via KERNEL32.dll!FindFirstFileW IAT:
-// short-circuits absent directories via PhysfsVfsCache and upgrades live scans to
-// FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH) (Win7+ safe).
+// Startup FindFirstFileW IAT hook: negative dir-enum filter + FindFirstFileExW(LARGE_FETCH).
 bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
                                      PhysfsVfsCache* cache,
                                      bool pinned_permanent = true);
 
 void DetachStartupFindFirstAccelIat() noexcept;
 
-// Optional barrier callback fired whenever CreateFileW / GetFileAttributesExW / FindFirstFileW
-// accesses a path containing "save games" (ensures pending async save commits are flushed first).
+// Barrier fired when IAT hooks touch "save games" to flush pending async save commits.
 using SaveGamesBarrierFn = void(*)() noexcept;
 void SetSaveGamesBarrierCallback(SaveGamesBarrierFn cb) noexcept;
 

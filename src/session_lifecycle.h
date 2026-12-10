@@ -6,14 +6,8 @@
 
 namespace ckit::lifecycle {
 
-// Fixed-capacity, zero-heap, Loader-Lock-safe session lifecycle bus.
-// Enforces strict separation between read-only caches and write-back stores:
-// - ReadOnlyCache callbacks fire on PostSaveLoad, WorldPointerChanged, WorldInitBegin (when switching
-//   from a prior live world), and PreWorldDestroy.
-// - WriteBackStore callbacks fire ONLY on PreWorldDestroy (or an unbracketed WorldPointerChanged
-//   where PreWorldDestroy was missed), preventing post-load dirty-store wipes.
-// - Seqlock-style even/odd read_epoch_ + spin-serialization guarantee CAS losers never read
-//   half-cleared caches while another thread is running invalidation callbacks.
+// Zero-heap, Loader-Lock-safe session lifecycle bus separating ReadOnlyCache from WriteBackStore.
+// Even/odd read_epoch_ + bus lock prevent readers from observing half-cleared caches.
 template <size_t MaxCallbacks = 32u>
 class SessionLifecycleBus {
     static_assert(MaxCallbacks >= 1u, "MaxCallbacks must be >= 1");
@@ -29,10 +23,7 @@ public:
         return RegisterInto(wb_cbs_, wb_count_, cb);
     }
 
-    // Call BEFORE loading a save into `world_ptr`.
-    // Marks the load bracket active so PollWorldPointer will not fire spuriously for `world_ptr`.
-    // If transitioning directly from a different live world, immediately invalidates read-only caches
-    // so hooks firing during save-load never observe stale data from the previous world.
+    // Call before save load; brackets PollWorldPointer and flushes RO caches if switching live worlds.
     void NotifyWorldInitBegin(uintptr_t world_ptr) noexcept {
         AcquireBusLock();
         in_load_bracket_.store(true, std::memory_order_release);
@@ -45,8 +36,7 @@ public:
         ReleaseBusLock();
     }
 
-    // Call AFTER a save finishes loading.
-    // Invalidates ONLY read-only caches; preserves dirty write-back stores populated during load.
+    // Call after save load; invalidates RO caches only (preserves dirty write-back stores).
     void NotifyPostSaveLoad(uintptr_t world_ptr = 0u) noexcept {
         AcquireBusLock();
         if (world_ptr != 0u) {
@@ -59,9 +49,7 @@ public:
         ReleaseBusLock();
     }
 
-    // Call BEFORE tearing down an existing world (MapClear / exit-to-menu teardown).
-    // Clears observed_world_ to prevent heap-reuse ABA on the next campaign and invalidates
-    // both write-back stores and read-only caches.
+    // Call before world teardown; clears observed_world_ (prevents heap-reuse ABA) and flushes WB + RO.
     void NotifyPreWorldDestroy() noexcept {
         AcquireBusLock();
         in_load_bracket_.store(false, std::memory_order_release);
@@ -75,9 +63,7 @@ public:
         ReleaseBusLock();
     }
 
-    // Polls for in-process world pointer replacement (e.g. no-restart main-menu reload).
-    // Fast path is a single acquire load + quiescent check; slow path serializes under bus lock
-    // so racing threads wait until invalidation completes before reading caches.
+    // Polls for in-process world pointer replacement; serializes racing threads under bus lock.
     bool PollWorldPointer(uintptr_t cur_world_ptr, uintptr_t* out_prev = nullptr) noexcept {
         if (cur_world_ptr == 0u) return false;
         const uintptr_t fast_prev = observed_world_.load(std::memory_order_acquire);

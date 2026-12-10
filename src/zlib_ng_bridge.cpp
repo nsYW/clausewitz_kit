@@ -271,12 +271,8 @@ uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs, const ZlibBr
         }
     }
 
-    // Inflate group: install inflate/end/reset BEFORE inflateInit2_/inflateInit_!
-    // SAFETY WARNING: Multi-chunk decoders (such as libpng decoding multi-IDAT PNGs) call
-    // inflateReset() between chunks. If inflateInit_/inflateInit2_ is hooked WITHOUT
-    // inflateReset(), legacy inflateReset() will interpret our ZngBridgeState* as a legacy
-    // zlib 1.2.x internal_state* and crash! Set `cfg.require_inflate_reset = true` to
-    // hard-block enabling inflate unless `addrs.inflate_reset` is present and hooked.
+    // Install inflate/end/reset BEFORE inflateInit* so newly allocated ZngBridgeState* is always handled.
+    // If cfg.require_inflate_reset is set, block inflate unless inflate_reset is hooked.
     const bool has_any_inflate_init = (addrs.inflate_init2 != 0u) || (addrs.inflate_init != 0u);
     const bool inflate_reset_allowed = (!cfg.require_inflate_reset) || (addrs.inflate_reset != 0u);
     if (cfg.enable_inflate && has_any_inflate_init && addrs.inflate && addrs.inflate_end && inflate_reset_allowed) {

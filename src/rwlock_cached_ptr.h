@@ -1,13 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: ABA-Immune Lock-Free Striped SeqLock Reader for Clausewitz
-// Dirty-Cached Pointers Guarded by Spin-RWLock { int32_t readers; int32_t writers; }
-//
-// Eliminates multi-core `lock inc` / `lock dec` cache-line bouncing on clean
-// read-mostly cached pointers while preventing ABA / torn-intermediate-pointer
-// reads via a 64-stripe cacheline-padded monotonic 64-bit SeqLock epoch table.
-// Zero writes on the clean read fast path; strictly C++20 data-race-free.
-// -----------------------------------------------------------------------------
+// ABA-immune lock-free striped SeqLock reader for dirty-cached pointers guarded by {readers, writers}.
 
 #include <atomic>
 #include <cstddef>
@@ -21,8 +13,7 @@ struct alignas(64) SeqLockStripe {
     std::atomic<uint64_t> epoch{0ULL};
 };
 
-// 64 cacheline-isolated stripes shared across all callers of a given refresh family.
-// Even epoch = quiescent; odd epoch = refresh in progress under engine write lock.
+// 64 cacheline-isolated stripes: even epoch = quiescent, odd = refresh active.
 inline SeqLockStripe& GetCachedPtrStripe(const void* obj) noexcept {
     static SeqLockStripe s_stripes[64];
     const size_t idx = (reinterpret_cast<uintptr_t>(obj) >> 6) & 63u;
@@ -31,14 +22,8 @@ inline SeqLockStripe& GetCachedPtrStripe(const void* obj) noexcept {
 
 } // namespace detail
 
-// Layout assumptions (verified on Clausewitz COrder/COrdersGroup caches):
-// - lock_ptr + 0x00: int32_t readers (atomic)
-// - lock_ptr + 0x04: int32_t writers (atomic, >0 while refresh holds write lock)
-// - dirty_byte:      uint8_t (0 = clean, !=0 = needs refresh; cleared AFTER ptr write)
-// - cached_ptr_slot: void*   (ONLY written inside refresh_fn under write_lock!)
-//
-// Precondition: ALL callers that invoke refresh_fn MUST go through this helper
-// (so every write to cached_ptr_slot increments the striped SeqLock epoch).
+// ABI layout: lock_ptr+0x00 int32_t readers, +0x04 int32_t writers; dirty_byte cleared after ptr write.
+// Precondition: all refresh_fn writers must route through this helper to bump the stripe epoch.
 template <typename WriteLockFn, typename RefreshFn, typename WriteUnlockFn>
 inline void* ReadDirtyCachedPtrLockFree(void* obj,
                                         void* lock_ptr,
@@ -53,11 +38,7 @@ inline void* ReadDirtyCachedPtrLockFree(void* obj,
     std::atomic_ref<uint8_t> dirty_ref(*dirty_byte);
     std::atomic_ref<void*>   ptr_ref(*cached_ptr_slot);
 
-    // Zero-write, ABA-immune SeqLock fast path:
-    // 1. Acquire-load monotonic 64-bit epoch (reject if odd -> refresh active).
-    // 2. Check dirty==0 and writers==0.
-    // 3. Load cached pointer + acquire fence.
-    // 4. Re-verify epoch unchanged (64-bit monotonic -> zero ABA) and dirty==0 && writers==0.
+    // Zero-write SeqLock fast path; acquire fence orders cached_ptr load before re-validation.
     const uint64_t seq0 = stripe.load(std::memory_order_acquire);
     if ((seq0 & 1ULL) == 0ULL &&
         dirty_ref.load(std::memory_order_acquire) == 0u &&
@@ -71,7 +52,6 @@ inline void* ReadDirtyCachedPtrLockFree(void* obj,
         }
     }
 
-    // Slow path: acquire engine write lock, bracket refresh_fn with odd/even epoch bumps.
     write_lock(lock_ptr);
     if (dirty_ref.load(std::memory_order_acquire) != 0u) {
         stripe.fetch_add(1ULL, std::memory_order_acq_rel); // odd: full barrier before refresh writes ptr

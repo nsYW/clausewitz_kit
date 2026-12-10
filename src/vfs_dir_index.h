@@ -1,12 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// clausewitz_kit: Unified O(1) RAM Directory Listing & Negative-Stat VFS Index
-// Walks game/mod root directories once via Win32 FindFirstFileExW (large fetch),
-// normalizes relative paths deterministically, and serves lock-free/shared-lock
-// O(1) positive, negative, and directory-listing queries while bypassing mutable
-// dynamic subtrees (save games, logs, dumps, crashes).
-// 100% checksum-neutral, MP & Ironman safe, Win7-safe.
-// -----------------------------------------------------------------------------
+// O(1) RAM directory-listing & negative-stat VFS index with dynamic-subtree bypass.
 
 #include <atomic>
 #include <cstddef>
@@ -50,14 +43,11 @@ struct VfsDirectoryIndexStats {
     bool     dirty              = false;
 };
 
-// Deterministic FNV-1a 64-bit VFS path hash with identical UTF-8 / UTF-16
-// normalization ('\' -> '/', strip './', collapse '//', ASCII lowercase).
+// FNV-1a 64-bit path hash with identical UTF-8/UTF-16 normalization ('\' -> '/', lowercase).
 [[nodiscard]] uint64_t HashVfsPath(std::string_view rel_path) noexcept;
 [[nodiscard]] uint64_t HashVfsPath(std::wstring_view rel_path) noexcept;
 
-// Unified cross-game O(1) RAM VFS index.
-// Root precedence: later entries in `root_dirs` override earlier entries
-// (matching Paradox base-game + mod load order).
+// Later entries in root_dirs override earlier ones (matching base-game + mod load order).
 class VfsDirectoryIndex {
 public:
     VfsDirectoryIndex() noexcept;
@@ -66,40 +56,27 @@ public:
     VfsDirectoryIndex(const VfsDirectoryIndex&) = delete;
     VfsDirectoryIndex& operator=(const VfsDirectoryIndex&) = delete;
 
-    // Walks each root directory tree using Win32 FindFirstFileExW
-    // (FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH), skipping `excluded_subtrees`.
-    // Returns true if indexing completed with at least one valid root (or empty root_dirs).
     bool build_from_roots(
         const std::vector<std::wstring>& root_dirs,
         const std::vector<std::wstring>& excluded_subtrees = {
             L"save games", L"logs", L"dumps", L"crashes"
         });
 
-    // Marks the index immutable so `query()` and `list_directory()` execute
-    // lock-free until `invalidate_path()`, `mark_dirty()`, or `clear()`.
+    // Marks index immutable for lock-free reads until invalidate_path()/mark_dirty()/clear().
     void freeze() noexcept;
 
-    // O(1) zero-allocation stat/existence lookup.
-    // Paths under excluded subtrees, unsafe traversal/absolute paths, or dirty/
-    // invalidated entries always return `VfsLookupResult::BypassDynamic`.
+    // Excluded, unsafe/absolute, or invalidated paths return BypassDynamic.
     [[nodiscard]] VfsLookupResult query(std::string_view rel_path, VfsEntryMeta& out) const noexcept;
     [[nodiscard]] VfsLookupResult query(std::wstring_view rel_path, VfsEntryMeta& out) const;
 
-    // O(1) RAM directory listing (sorted deterministically by normalized rel_path).
-    // Returns HitDir on cached listing, DefiniteNotFound if absent, or
-    // BypassDynamic if the directory is excluded, invalidated, or dirty.
     [[nodiscard]] VfsLookupResult list_directory(
         std::string_view rel_dir, std::vector<VfsDirChild>& out) const;
 
-    // Convenience direct-return overload (returns empty vector if not HitDir).
     [[nodiscard]] std::vector<VfsDirChild> list_directory(std::string_view rel_dir) const;
 
-    // Invalidates a specific relative path (and its parent directory listing)
-    // when a runtime write/delete occurs outside excluded subtrees.
     void invalidate_path(std::string_view rel_path);
     void invalidate_path(std::wstring_view rel_path);
 
-    // Globally marks the index dirty so all subsequent queries return BypassDynamic.
     void mark_dirty() noexcept;
 
     void clear() noexcept;
