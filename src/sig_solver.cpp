@@ -147,8 +147,10 @@ void SolveTable(const sig_engine::PeView& pe_in,
     LARGE_INTEGER t0a{}, t0b{};
     QueryPerformanceCounter(&t0a);
 
-    // SolveTable always runs outside DllMain Loader Lock, so parallel scanning and a single-pass
-    // unified code index are safe and collapse multi-pass XREF/Imm32 cold solves from ~9s to <0.5s.
+    // Strictly preserve pe_in.allow_parallel: live DLL injection runs inside DllMain under the
+    // Windows OS Loader Lock where spawning std::thread workers causes a 100% deterministic deadlock.
+    // Single-pass unified code indexing still collapses cold solves while staying strictly single-threaded
+    // whenever pe_in.allow_parallel is false.
     const bool needs_code_index =
         (v.rip_xref_count > 0u && v.rip_xref_descs != nullptr) ||
         (v.iat_thunk_count > 0u && v.iat_thunk_descs != nullptr) ||
@@ -158,13 +160,10 @@ void SolveTable(const sig_engine::PeView& pe_in,
         (v.enable_ctfi && v.ctfi_kw_count > 0u && v.ctfi_kws != nullptr && v.ctfi_syms != nullptr);
 
     sig_engine::PeView pe_local;
-    const bool use_local_pe = pe_in.valid && (!pe_in.allow_parallel || (needs_code_index && !pe_in.code_index));
+    const bool use_local_pe = pe_in.valid && needs_code_index && !pe_in.code_index;
     if (use_local_pe) {
         pe_local = pe_in;
-        pe_local.allow_parallel = true;
-        if (needs_code_index && !pe_local.code_index) {
-            sig_engine::BuildUnifiedCodeIndex(pe_local, pe_local.allow_parallel);
-        }
+        sig_engine::BuildUnifiedCodeIndex(pe_local, pe_local.allow_parallel);
     }
     const sig_engine::PeView& pe = use_local_pe ? pe_local : pe_in;
 
