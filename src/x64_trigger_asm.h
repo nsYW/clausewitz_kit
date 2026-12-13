@@ -70,7 +70,13 @@ public:
         uint8_t* const rx_dst = cur_slab_->rx_base + aligned;
         std::memcpy(rw_dst, code_bytes, len);
         cur_slab_->used = aligned + len;
+#if defined(_M_X64) || defined(__x86_64__)
+        // x86-64 maintains hardware D-cache/I-cache coherence; avoid per-function NtFlushInstructionCache
+        // syscalls that trigger heavy HVCI/VBS overhead on 40k+ trigger mods (paired with reader acquire).
+        std::atomic_thread_fence(std::memory_order_release);
+#else
         FlushInstructionCache(GetCurrentProcess(), rx_dst, len);
+#endif
 
         if (cur_slab_->grow_tbl && cur_slab_->rf_arr && cur_slab_->rf_cnt < cur_slab_->rf_max) {
             RUNTIME_FUNCTION& rf = cur_slab_->rf_arr[cur_slab_->rf_cnt++];
