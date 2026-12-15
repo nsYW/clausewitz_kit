@@ -49,6 +49,18 @@ void GovernorCore::P2Quantile95::Observe(float x) noexcept {
         ++n[i];
     }
 
+    // Exponential forgetting cap (P0-6): keep effective window ~128-256 frames so early-game spikes decay cleanly.
+    if (n[4] >= 128u) {
+        n[0] = 1u;
+        for (uint32_t i = 1u; i < 5u; ++i) {
+            uint32_t scaled = (n[i] + 1u) >> 1;
+            if (scaled <= n[i - 1u]) scaled = n[i - 1u] + 1u;
+            n[i] = scaled;
+        }
+        q[0] += 0.125f * (q[1] - q[0]);
+        q[4] -= 0.125f * (q[4] - q[3]);
+    }
+
     const double span = static_cast<double>(n[4] - 1u);
     const double np[5] = {
         1.0,
@@ -565,9 +577,9 @@ uint32_t GovernorCore::ComputeAdaptiveIntervalMs(
         }
     }
 
-    // Schmitt deadband hysteresis to eliminate frame-to-frame interval jitter.
+    // Schmitt deadband hysteresis to eliminate steady-state frame-to-frame interval jitter (P0-6).
     const uint32_t prev = last_applied_interval_ms_.load(std::memory_order_relaxed);
-    if (prev != 0u && prev >= min_ms && prev <= max_ms && raw_ms != eff_interactive && raw_ms != i_star) {
+    if (prev != 0u && prev >= min_ms && prev <= max_ms && raw_ms != eff_interactive) {
         const uint32_t deadband = (prev >= 32u) ? (prev >> 4) : 2u;
         const uint32_t diff     = (raw_ms > prev) ? (raw_ms - prev) : (prev - raw_ms);
         if (diff <= deadband) {

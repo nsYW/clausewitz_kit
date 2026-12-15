@@ -1,9 +1,15 @@
 #pragma once
-// Wait-free O(1) Fibonacci-hashed localisation table cache (0 LOCK ops on hot reads, retired-list UAF-safe).
+// Wait-free O(1) localisation table cache (0 LOCK ops on hot reads, retired-list UAF-safe).
+// Uses an owned contiguous sorted copy + adaptive <=16-bit Radix Prefix Directory (<=256 KB,
+// ~3 entries per bucket on 1 cache line, exact std::lower_bound first-entry semantics) for
+// sorted 64-bit FNV-1a tables, with open-addressing fallback for unsorted inputs, and
+// per-object stability tracking so multi-table (e.g. primary + fallback language) alternating
+// lookups never ping-pong reset the build counter.
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <vector>
@@ -25,14 +31,22 @@ struct LocHashSlot {
 static_assert(sizeof(LocHashSlot) == 16u, "LocHashSlot must be 16 bytes");
 
 struct LocHashSnapshot {
-    const uint8_t*                 obj           = nullptr;
-    const LocHashEntry*            data          = nullptr;
-    int32_t                        count         = 0;
-    uint32_t                       epoch         = 0u;
-    uint32_t                       session_epoch = 0u;
-    uint32_t                       shift         = 60u;
-    uint32_t                       mask          = 0u;
-    std::unique_ptr<LocHashSlot[]> slots;
+    const uint8_t*                  obj           = nullptr;
+    const LocHashEntry*             data          = nullptr;
+    int32_t                         count         = 0;
+    uint32_t                        epoch         = 0u;
+    uint32_t                        session_epoch = 0u;
+
+    // Mode 1 (primary): owned sorted copy + adaptive radix prefix directory (<=256 KB).
+    bool                            use_radix     = false;
+    uint32_t                        radix_shift   = 64u;
+    std::unique_ptr<LocHashEntry[]> entries;
+    std::unique_ptr<uint32_t[]>     buckets;
+
+    // Mode 2 (fallback for unsorted arrays): Fibonacci open-addressing table.
+    uint32_t                        shift         = 60u;
+    uint32_t                        mask          = 0u;
+    std::unique_ptr<LocHashSlot[]>  slots;
 
     __forceinline bool Matches(const uint8_t* q_obj,
                                const LocHashEntry* q_data,
@@ -56,17 +70,75 @@ struct LocHashSnapshot {
             return false;
         }
 
+        const size_t n = static_cast<size_t>(in_count);
+        auto* raw_entries = new (std::nothrow) LocHashEntry[n];
+        if (!raw_entries) {
+            return false;
+        }
+        std::memcpy(raw_entries, in_data, n * sizeof(LocHashEntry));
+
+        bool is_sorted = true;
+        for (size_t i = 1u; i < n; ++i) {
+            if (raw_entries[i].hash64 < raw_entries[i - 1u].hash64) {
+                is_sorted = false;
+                break;
+            }
+        }
+
+        if (is_sorted) {
+            // Choose adaptive radix bits so average bucket holds ~2-4 entries, capped at 16 bits (256 KB).
+            uint32_t radix_bits = 4u;
+            const size_t target = n >> 1u;
+            while (radix_bits < 16u && (size_t(1) << (radix_bits + 1u)) <= target) {
+                ++radix_bits;
+            }
+            const size_t num_buckets = size_t(1) << radix_bits;
+            const uint32_t rshift = 64u - radix_bits;
+
+            auto* raw_buckets = new (std::nothrow) uint32_t[num_buckets + 1u];
+            if (!raw_buckets) {
+                delete[] raw_entries;
+                return false;
+            }
+
+            size_t b = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                const size_t hb = static_cast<size_t>(raw_entries[i].hash64 >> rshift);
+                while (b <= hb) {
+                    raw_buckets[b++] = static_cast<uint32_t>(i);
+                }
+            }
+            while (b <= num_buckets) {
+                raw_buckets[b++] = static_cast<uint32_t>(n);
+            }
+
+            obj           = in_obj;
+            data          = in_data;
+            count         = in_count;
+            epoch         = in_epoch;
+            session_epoch = in_sess;
+            use_radix     = true;
+            radix_shift   = rshift;
+            entries.reset(raw_entries);
+            buckets.reset(raw_buckets);
+            slots.reset();
+            return true;
+        }
+
+        // Unsorted fallback: open-addressing Fibonacci hash table preserving FIRST-entry semantics.
         size_t cap = 16u;
-        const size_t min_cap = static_cast<size_t>(in_count) * 2u;
+        const size_t min_cap = n * 2u;
         while (cap < min_cap && cap < (size_t(1) << 26u)) {
             cap <<= 1u;
         }
         if (cap < min_cap) {
+            delete[] raw_entries;
             return false;
         }
 
         auto* raw_slots = new (std::nothrow) LocHashSlot[cap]();
         if (!raw_slots) {
+            delete[] raw_entries;
             return false;
         }
 
@@ -77,15 +149,14 @@ struct LocHashSnapshot {
         const uint32_t sh = 64u - log2_cap;
         const uint32_t mk = static_cast<uint32_t>(cap - 1u);
 
-        // Forward insertion preserves FIRST-entry semantics matching std::lower_bound.
-        for (int32_t i = 0; i < in_count; ++i) {
-            const uint64_t h = in_data[i].hash64;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t h = raw_entries[i].hash64;
             uint32_t idx = static_cast<uint32_t>((h * 0x9E3779B97F4A7C15ULL) >> sh);
             for (;;) {
                 LocHashSlot& s = raw_slots[idx];
                 if (s.tag == 0u) {
                     s.hash64 = h;
-                    s.off    = in_data[i].off;
+                    s.off    = raw_entries[i].off;
                     s.tag    = 1u;
                     break;
                 }
@@ -96,18 +167,59 @@ struct LocHashSnapshot {
             }
         }
 
+        delete[] raw_entries;
         obj           = in_obj;
         data          = in_data;
         count         = in_count;
         epoch         = in_epoch;
         session_epoch = in_sess;
+        use_radix     = false;
+        radix_shift   = 64u;
         shift         = sh;
         mask          = mk;
+        entries.reset();
+        buckets.reset();
         slots.reset(raw_slots);
         return true;
     }
 
     __forceinline bool FindOffset(uint64_t h, int32_t& out_off) const noexcept {
+        if (use_radix) {
+            const uint32_t b = static_cast<uint32_t>(h >> radix_shift);
+            const uint32_t* const bkt = buckets.get();
+            uint32_t lo = bkt[b];
+            uint32_t hi = bkt[b + 1u];
+            const LocHashEntry* const arr = entries.get();
+            const uint32_t len = hi - lo;
+            if (len <= 16u) {
+                for (uint32_t i = lo; i < hi; ++i) {
+                    const uint64_t eh = arr[i].hash64;
+                    if (eh >= h) {
+                        if (eh == h) {
+                            out_off = arr[i].off;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                return false;
+            }
+            // Binary search (lower_bound) for dense/skewed bucket, exact first-entry semantics.
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (arr[mid].hash64 < h) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < static_cast<uint32_t>(count) && arr[lo].hash64 == h) {
+                out_off = arr[lo].off;
+                return true;
+            }
+            return false;
+        }
+
         const LocHashSlot* const tbl = slots.get();
         const uint32_t mk = mask;
         uint32_t idx = static_cast<uint32_t>((h * 0x9E3779B97F4A7C15ULL) >> shift);
@@ -130,8 +242,8 @@ struct LocHashSnapshot {
 // `retired_` and destroyed only at process exit.
 class LocHashTableCache {
 public:
-    static constexpr size_t kMaxSlots   = 4u;
-    static constexpr size_t kMaxRetired = 32u;
+    static constexpr size_t kMaxSlots   = 8u;
+    static constexpr size_t kMaxRetired = 128u;
 
     ~LocHashTableCache() noexcept {
         for (size_t i = 0u; i < kMaxSlots; ++i) {
@@ -153,7 +265,11 @@ public:
         if (s0 != nullptr && s0->Matches(self, data, count, cur_epoch, cur_sess)) {
             return s0;
         }
-        for (size_t i = 1u; i < kMaxSlots; ++i) {
+        const LocHashSnapshot* s1 = snaps_[1].load(std::memory_order_acquire);
+        if (s1 != nullptr && s1->Matches(self, data, count, cur_epoch, cur_sess)) {
+            return s1;
+        }
+        for (size_t i = 2u; i < kMaxSlots; ++i) {
             const LocHashSnapshot* si = snaps_[i].load(std::memory_order_acquire);
             if (si != nullptr && si->Matches(self, data, count, cur_epoch, cur_sess)) {
                 return si;
@@ -182,15 +298,46 @@ public:
                 break;
             }
 
+            // Per-object stability tracking so alternating primary/fallback language tables
+            // accumulate hits independently instead of resetting each other on every call.
             if (build_threshold > 1u) {
-                if (stable_epoch_ != cur_epoch || stable_obj_ != self) {
-                    stable_epoch_ = cur_epoch;
-                    stable_obj_   = self;
-                    stable_hits_  = 1u;
+                StableTracker* tr = nullptr;
+                for (size_t i = 0u; i < kMaxSlots; ++i) {
+                    if (stable_[i].obj == self) {
+                        tr = &stable_[i];
+                        break;
+                    }
+                }
+                if (!tr) {
+                    for (size_t i = 0u; i < kMaxSlots; ++i) {
+                        if (stable_[i].obj == nullptr) {
+                            tr = &stable_[i];
+                            break;
+                        }
+                    }
+                    if (!tr) {
+                        tr = &stable_[stable_evict_++ & (kMaxSlots - 1u)];
+                        tr->rebuilds = 0u;
+                    }
+                    tr->obj   = self;
+                    tr->epoch = cur_epoch;
+                    tr->hits  = 1u;
                     break;
                 }
-                if (++stable_hits_ < build_threshold) {
+                if (tr->epoch != cur_epoch) {
+                    tr->epoch = cur_epoch;
+                    tr->hits  = 1u;
                     break;
+                }
+                // Adaptive backoff on rapid startup mutations: 64 -> 128 -> 256 -> 512 -> 1024 -> 2048.
+                const uint32_t shift_bo = (tr->rebuilds < 5u) ? tr->rebuilds : 5u;
+                uint32_t eff_thresh = build_threshold << shift_bo;
+                if (eff_thresh > 2048u) eff_thresh = 2048u;
+                if (++tr->hits < eff_thresh) {
+                    break;
+                }
+                if (tr->rebuilds < 32u) {
+                    ++tr->rebuilds;
                 }
             }
 
@@ -243,12 +390,18 @@ public:
     }
 
 private:
+    struct StableTracker {
+        const uint8_t* obj      = nullptr;
+        uint32_t       epoch    = 0xFFFFFFFFu;
+        uint32_t       hits     = 0u;
+        uint32_t       rebuilds = 0u;
+    };
+
     std::atomic<const LocHashSnapshot*>           snaps_[kMaxSlots]{};
     std::atomic<uint32_t>                         build_lock_{0u};
     std::vector<std::unique_ptr<LocHashSnapshot>> retired_;
-    uint32_t                                      stable_epoch_ = 0xFFFFFFFFu;
-    const uint8_t*                                stable_obj_   = nullptr;
-    uint32_t                                      stable_hits_  = 0u;
+    StableTracker                                 stable_[kMaxSlots]{};
+    uint32_t                                      stable_evict_ = 0u;
 };
 
 template <typename OrigFn, uint32_t DataOff = 0x20u, uint32_t CountOff = 0x2Cu>

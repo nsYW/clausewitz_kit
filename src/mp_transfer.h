@@ -15,18 +15,20 @@ enum class TransportKind : uint8_t {
 };
 
 struct MpTransferPolicy {
-    uint32_t steam_chunk_bytes        = 384u * 1024u;
-    uint32_t nakama_chunk_bytes       = 192u * 1024u;
-    uint32_t min_chunk_bytes          = 32u * 1024u;
-    uint32_t max_chunk_bytes          = 512u * 1024u;
-    uint32_t steam_max_window         = 6u;
-    uint32_t nakama_max_window        = 4u;
-    uint32_t max_in_flight_wire_bytes = 2048u * 1024u;
-    double   retransmit_timeout_sec   = 10.0;
-    double   rx_flush_grace_sec       = 3.0;
-    bool     compress_hotjoin         = true;
-    int32_t  hotjoin_zip_level        = 3;
-    int32_t  hotjoin_zip_threads      = 8;
+    uint32_t steam_chunk_bytes              = 64u * 1024u;   // 64 KB avoids host _alloca stack overflow & O(N^2) copy
+    uint32_t nakama_chunk_bytes             = 64u * 1024u;
+    uint32_t min_chunk_bytes                = 32u * 1024u;
+    uint32_t max_chunk_bytes                = 256u * 1024u;
+    uint32_t steam_max_window               = 10u;           // <= 640 KB in-flight (leaves ~384 KB Steam P2P headroom)
+    uint32_t nakama_max_window              = 24u;           // <= 1.5 MB in-flight on WebSocket/TCP Nakama
+    uint32_t steam_max_in_flight_wire_bytes = 640u * 1024u;  // Hard Steam P2P buffer guard (0 = use max_in_flight_wire_bytes)
+    uint32_t max_in_flight_wire_bytes       = 1536u * 1024u; // Nakama / general in-flight wire budget
+    double   retransmit_timeout_sec         = 3.0;           // Fast 3.0s Go-Back-N (vs 10-30s vanilla)
+    double   rx_flush_grace_sec             = 3.0;
+    bool     wire_is_base64                 = true;          // true for Base64 text chunks, false for raw binary chunks
+    bool     compress_hotjoin               = true;
+    int32_t  hotjoin_zip_level              = 3;
+    int32_t  hotjoin_zip_threads            = 8;
 };
 
 struct PumpPlan {

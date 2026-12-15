@@ -63,20 +63,27 @@ bool NeedsJccErratumPad() {
 // W^X Dual-Mapped JIT Code Slab (backed by eng::mem::WxDualMap)
 struct JitSlab {
     eng::mem::WxDualMap mem{};
-    uint8_t* rw_base = nullptr;
-    uint8_t* rx_base = nullptr;
-    size_t   cap     = 0;
-    size_t   used    = 0;
-    bool     wx_dual = false;
+    uint8_t* rw_base   = nullptr;
+    uint8_t* rx_base   = nullptr;
+    size_t   cap       = 0;
+    size_t   hot_cap   = 0; // BOLT Dual-Zone W^X split: Hot [0, 3 MiB), Cold [3 MiB, 4 MiB)
+    size_t   used      = 0;
+    size_t   cold_base = 0;
+    size_t   cold_used = 0;
+    bool     wx_dual   = false;
 
-    PVOID            grow_tbl   = nullptr;
-    RUNTIME_FUNCTION* rf_arr    = nullptr;
-    DWORD            rf_cnt     = 0;
-    DWORD            rf_max     = 0;
-    uint32_t         unwind_block_rva   = 0;
-    uint32_t         unwind_trig_rva    = 0;
-    uint32_t         unwind_leaf_rva    = 0;
-    uint32_t         unwind_formula_rva = 0;
+    PVOID             grow_tbl      = nullptr;
+    RUNTIME_FUNCTION* rf_arr        = nullptr;
+    DWORD             rf_cnt        = 0;
+    DWORD             rf_max        = 0;
+    PVOID             cold_grow_tbl = nullptr;
+    RUNTIME_FUNCTION* cold_rf_arr   = nullptr;
+    DWORD             cold_rf_cnt   = 0;
+    DWORD             cold_rf_max   = 0;
+    uint32_t          unwind_block_rva   = 0;
+    uint32_t          unwind_trig_rva    = 0;
+    uint32_t          unwind_leaf_rva    = 0;
+    uint32_t          unwind_formula_rva = 0;
 };
 
 using FnRtlAddGrowableFunctionTable    = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
@@ -102,7 +109,8 @@ void EnsureRtlGrowableTableProbedLocked() noexcept {
 SRWLOCK g_code_lock = SRWLOCK_INIT;
 JitSlab* g_cur_slab = nullptr;
 std::vector<JitSlab*> g_all_slabs;
-constexpr size_t kCodeSlabBytes = 2 * 1024 * 1024;
+constexpr size_t kCodeSlabBytes   = 4 * 1024 * 1024; // 4 MiB BOLT Dual-Zone W^X Slab (3 MiB Hot + 1 MiB Cold)
+constexpr size_t kHotZoneBytes    = 3 * 1024 * 1024;
 constexpr DWORD  kMaxFuncsPerSlab = 8192;
 
 std::atomic<uint64_t>  g_jit_compiled{0};
@@ -153,14 +161,24 @@ static inline uint16_t MakeUnwindCode(uint8_t prolog_off, uint8_t op, uint8_t in
     return static_cast<uint16_t>(prolog_off) | (static_cast<uint16_t>(op & 0x0F) << 8) | (static_cast<uint16_t>(info & 0x0F) << 12);
 }
 
+struct HotColdFixup {
+    bool   from_cold;
+    size_t disp32_off;
+    size_t target_off;
+};
+
 struct AbsCallFixup {
     bool      in_cold    = false;
     size_t    disp32_off = 0u;
     uintptr_t target_va  = 0u;
 };
 
-JitSlab* CreateNewSlabLocked(size_t min_bytes, uintptr_t hint_anchor_va = 0u) {
-    size_t sz = (min_bytes > kCodeSlabBytes) ? ((min_bytes + 65535) & ~size_t(65535)) : kCodeSlabBytes;
+JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u, size_t min_cold_bytes = 0u) {
+    size_t hot_sz  = (min_hot_bytes > kHotZoneBytes) ? ((min_hot_bytes + 65535u) & ~size_t(65535u)) : kHotZoneBytes;
+    size_t cold_sz = (min_cold_bytes > (kCodeSlabBytes - kHotZoneBytes))
+                         ? ((min_cold_bytes + 65535u) & ~size_t(65535u))
+                         : (kCodeSlabBytes - kHotZoneBytes);
+    size_t sz = hot_sz + cold_sz;
     auto* slab = new JitSlab();
 
     eng::mem::WxDualMap reg{};
@@ -176,11 +194,13 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes, uintptr_t hint_anchor_va = 0u) {
         delete slab;
         return nullptr;
     }
-    slab->mem     = reg;
-    slab->cap     = reg.size;
-    slab->rw_base = reg.rw_base;
-    slab->rx_base = reg.rx_base;
-    slab->wx_dual = reg.wx_dual;
+    slab->mem       = reg;
+    slab->cap       = reg.size;
+    slab->hot_cap   = hot_sz;
+    slab->cold_base = hot_sz;
+    slab->rw_base   = reg.rw_base;
+    slab->rx_base   = reg.rx_base;
+    slab->wx_dual   = reg.wx_dual;
 
     // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in EmitPrologue()
     UnwindInfoBlock uib{};
@@ -239,6 +259,13 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes, uintptr_t hint_anchor_va = 0u) {
     memcpy(slab->rw_base + 64, &uif, sizeof(uif));
     slab->used = 96;
 
+    // Mirror UNWIND_INFO table at the head of Cold Zone so RtlVirtualUnwind resolves cold stubs cleanly.
+    memcpy(slab->rw_base + slab->cold_base + 0,  &uib, sizeof(uib));
+    memcpy(slab->rw_base + slab->cold_base + 32, &uit, sizeof(uit));
+    memcpy(slab->rw_base + slab->cold_base + 48, &uil, sizeof(uil));
+    memcpy(slab->rw_base + slab->cold_base + 64, &uif, sizeof(uif));
+    slab->cold_used = slab->cold_base + 96;
+
     eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
 
     EnsureRtlGrowableTableProbedLocked();
@@ -247,10 +274,19 @@ JitSlab* CreateNewSlabLocked(size_t min_bytes, uintptr_t hint_anchor_va = 0u) {
         slab->rf_max = kMaxFuncsPerSlab;
         slab->rf_cnt = 0;
         uintptr_t rx_u = reinterpret_cast<uintptr_t>(slab->rx_base);
-        if (g_fn_rtl_add_gft(&slab->grow_tbl, slab->rf_arr, 0, slab->rf_max, rx_u, rx_u + slab->cap) != 0) {
+        if (g_fn_rtl_add_gft(&slab->grow_tbl, slab->rf_arr, 0, slab->rf_max, rx_u, rx_u + slab->hot_cap) != 0) {
             delete[] slab->rf_arr;
             slab->rf_arr = nullptr;
             slab->grow_tbl = nullptr;
+        }
+        slab->cold_rf_arr = new RUNTIME_FUNCTION[kMaxFuncsPerSlab]{};
+        slab->cold_rf_max = kMaxFuncsPerSlab;
+        slab->cold_rf_cnt = 0;
+        uintptr_t cold_rx_u = rx_u + slab->cold_base;
+        if (g_fn_rtl_add_gft(&slab->cold_grow_tbl, slab->cold_rf_arr, 0, slab->cold_rf_max, cold_rx_u, rx_u + slab->cap) != 0) {
+            delete[] slab->cold_rf_arr;
+            slab->cold_rf_arr = nullptr;
+            slab->cold_grow_tbl = nullptr;
         }
     }
 
@@ -285,7 +321,7 @@ void* CommitJitCode(const uint8_t* code_bytes,
     if (out_rel32_out_of_range) *out_rel32_out_of_range = false;
     AcquireSRWLockExclusive(&g_code_lock);
     size_t aligned = g_cur_slab ? ((g_cur_slab->used + 31) & ~size_t(31)) : 0;
-    if (!g_cur_slab || aligned + len > g_cur_slab->cap ||
+    if (!g_cur_slab || aligned + len > g_cur_slab->hot_cap ||
         (g_cur_slab->grow_tbl && g_cur_slab->rf_cnt >= g_cur_slab->rf_max)) {
         g_cur_slab = CreateNewSlabLocked(len + 128, hint_anchor_va);
         if (!g_cur_slab) {
@@ -340,6 +376,113 @@ void* CommitJitCode(const uint8_t* code_bytes,
 
     ReleaseSRWLockExclusive(&g_code_lock);
     return rx_dst;
+}
+
+// BOLT True Dual-Zone W^X Commit: places hot body in Hot Zone [0, 3 MiB) and cold stubs in Cold Zone [3 MiB, 4 MiB)
+// on physically separate 4 KB pages / iTLB entries, patching cross-zone rel32 jumps & registering dual UNWIND tables.
+void* CommitJitCodeDualZone(const uint8_t* hot_bytes,
+                            size_t hot_len,
+                            const uint8_t* cold_bytes,
+                            size_t cold_len,
+                            const std::vector<HotColdFixup>* hc_fixups,
+                            UnwindKind uw_kind,
+                            const std::vector<AbsCallFixup>* call_fixups = nullptr,
+                            uintptr_t hint_anchor_va = 0u,
+                            bool* out_rel32_out_of_range = nullptr) {
+    if (cold_len == 0u || !cold_bytes) {
+        return CommitJitCode(hot_bytes, hot_len, uw_kind, call_fixups, hint_anchor_va, out_rel32_out_of_range);
+    }
+    if (out_rel32_out_of_range) *out_rel32_out_of_range = false;
+    AcquireSRWLockExclusive(&g_code_lock);
+
+    size_t hot_al  = g_cur_slab ? ((g_cur_slab->used + 31u) & ~size_t(31u)) : 0u;
+    size_t cold_al = g_cur_slab ? ((g_cur_slab->cold_used + 15u) & ~size_t(15u)) : 0u;
+    if (!g_cur_slab ||
+        hot_al + hot_len > g_cur_slab->hot_cap ||
+        cold_al + cold_len > g_cur_slab->cap ||
+        (g_cur_slab->grow_tbl && g_cur_slab->rf_cnt >= g_cur_slab->rf_max) ||
+        (g_cur_slab->cold_grow_tbl && g_cur_slab->cold_rf_cnt >= g_cur_slab->cold_rf_max)) {
+        g_cur_slab = CreateNewSlabLocked(hot_len + 128u, hint_anchor_va, cold_len + 128u);
+        if (!g_cur_slab) {
+            ReleaseSRWLockExclusive(&g_code_lock);
+            return nullptr;
+        }
+        hot_al  = (g_cur_slab->used + 31u) & ~size_t(31u);
+        cold_al = (g_cur_slab->cold_used + 15u) & ~size_t(15u);
+    }
+
+    uint8_t* const hot_rw  = g_cur_slab->rw_base + hot_al;
+    uint8_t* const hot_rx  = g_cur_slab->rx_base + hot_al;
+    uint8_t* const cold_rw = g_cur_slab->rw_base + cold_al;
+    uint8_t* const cold_rx = g_cur_slab->rx_base + cold_al;
+    const uintptr_t hot_rx_u  = reinterpret_cast<uintptr_t>(hot_rx);
+    const uintptr_t cold_rx_u = reinterpret_cast<uintptr_t>(cold_rx);
+
+    if (call_fixups && !call_fixups->empty()) {
+        for (const auto& fx : *call_fixups) {
+            const size_t lim = fx.in_cold ? cold_len : hot_len;
+            if (fx.disp32_off + 4u > lim) {
+                ReleaseSRWLockExclusive(&g_code_lock);
+                return nullptr;
+            }
+            const uintptr_t next_ip = (fx.in_cold ? cold_rx_u : hot_rx_u) + fx.disp32_off + 4u;
+            const int64_t rel = static_cast<int64_t>(fx.target_va) - static_cast<int64_t>(next_ip);
+            if (rel < INT32_MIN || rel > INT32_MAX) {
+                if (out_rel32_out_of_range) *out_rel32_out_of_range = true;
+                ReleaseSRWLockExclusive(&g_code_lock);
+                return nullptr;
+            }
+        }
+    }
+
+    memcpy(hot_rw, hot_bytes, hot_len);
+    memcpy(cold_rw, cold_bytes, cold_len);
+
+    if (hc_fixups) {
+        for (const auto& f : *hc_fixups) {
+            const size_t src_off = f.from_cold ? (cold_al + f.disp32_off) : (hot_al + f.disp32_off);
+            const size_t dst_off = f.from_cold ? (hot_al + f.target_off) : (cold_al + f.target_off);
+            const int32_t rel = static_cast<int32_t>(
+                static_cast<intptr_t>(dst_off) - static_cast<intptr_t>(src_off + 4u));
+            memcpy(g_cur_slab->rw_base + src_off, &rel, 4u);
+        }
+    }
+    if (call_fixups && !call_fixups->empty()) {
+        for (const auto& fx : *call_fixups) {
+            const uintptr_t next_ip = (fx.in_cold ? cold_rx_u : hot_rx_u) + fx.disp32_off + 4u;
+            const int32_t rel = static_cast<int32_t>(
+                static_cast<int64_t>(fx.target_va) - static_cast<int64_t>(next_ip));
+            memcpy((fx.in_cold ? cold_rw : hot_rw) + fx.disp32_off, &rel, 4u);
+        }
+    }
+
+    g_cur_slab->used      = hot_al + hot_len;
+    g_cur_slab->cold_used = cold_al + cold_len;
+    FlushInstructionCache(GetCurrentProcess(), hot_rx, hot_len);
+    FlushInstructionCache(GetCurrentProcess(), cold_rx, cold_len);
+
+    const uint32_t uw_rva = (uw_kind == UnwindKind::Trig) ? g_cur_slab->unwind_trig_rva
+                          : (uw_kind == UnwindKind::Leaf) ? g_cur_slab->unwind_leaf_rva
+                          : (uw_kind == UnwindKind::Formula) ? g_cur_slab->unwind_formula_rva
+                          : g_cur_slab->unwind_block_rva;
+
+    if (g_cur_slab->grow_tbl && g_cur_slab->rf_arr && g_cur_slab->rf_cnt < g_cur_slab->rf_max) {
+        RUNTIME_FUNCTION& rf = g_cur_slab->rf_arr[g_cur_slab->rf_cnt++];
+        rf.BeginAddress = static_cast<DWORD>(hot_al);
+        rf.EndAddress   = static_cast<DWORD>(hot_al + hot_len);
+        rf.UnwindData   = uw_rva;
+        if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
+    }
+    if (g_cur_slab->cold_grow_tbl && g_cur_slab->cold_rf_arr && g_cur_slab->cold_rf_cnt < g_cur_slab->cold_rf_max) {
+        RUNTIME_FUNCTION& rf = g_cur_slab->cold_rf_arr[g_cur_slab->cold_rf_cnt++];
+        rf.BeginAddress = static_cast<DWORD>(cold_al - g_cur_slab->cold_base);
+        rf.EndAddress   = static_cast<DWORD>((cold_al - g_cur_slab->cold_base) + cold_len);
+        rf.UnwindData   = uw_rva;
+        if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->cold_grow_tbl, g_cur_slab->cold_rf_cnt);
+    }
+
+    ReleaseSRWLockExclusive(&g_code_lock);
+    return hot_rx;
 }
 
 int64_t __fastcall FixedMulScaleSatI64Fallback(int64_t a, int64_t b, int64_t scale) noexcept {
@@ -417,11 +560,6 @@ struct X64Asm {
     };
     std::vector<Fixup> fixups;
 
-    struct HotColdFixup {
-        bool   from_cold;
-        size_t disp32_off;
-        size_t target_off;
-    };
     std::vector<HotColdFixup> hc_fixups;
     std::vector<AbsCallFixup> abs_call_fixups;
 
@@ -1408,10 +1546,11 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
     if (count == 0u) return;
 
     struct VarFact {
-        uint16_t var_id    = 0u;
-        bool     is_const  = false;
-        int32_t  const_val = 0;
-        uint32_t vn        = 0u;
+        uint16_t var_id        = 0u;
+        bool     is_const      = false;
+        bool     known_present = false;
+        int32_t  const_val     = 0;
+        uint32_t vn            = 0u;
     };
     struct ExprKey {
         uint8_t  op     = 0u;
@@ -1477,22 +1616,32 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                 } else {
                     const auto& base = bb_out_facts[preds[b][0]];
                     for (const auto& f : base) {
-                        if (!f.is_const) continue;
-                        bool agree = true;
+                        if (!f.is_const && !f.known_present) continue;
+                        bool agree_const   = f.is_const;
+                        bool agree_present = f.known_present;
                         for (size_t pi = 1u; pi < preds[b].size(); ++pi) {
-                            bool found = false;
+                            bool found_const   = false;
+                            bool found_present = false;
                             for (const auto& of : bb_out_facts[preds[b][pi]]) {
-                                if (of.var_id == f.var_id && of.is_const && of.const_val == f.const_val) {
-                                    found = true;
+                                if (of.var_id == f.var_id) {
+                                    if (of.is_const && of.const_val == f.const_val) found_const = true;
+                                    if (of.known_present) found_present = true;
                                     break;
                                 }
                             }
-                            if (!found) {
-                                agree = false;
-                                break;
-                            }
+                            if (!found_const)   agree_const   = false;
+                            if (!found_present) agree_present = false;
+                            if (!agree_const && !agree_present) break;
                         }
-                        if (agree) facts.push_back(f);
+                        if (agree_const || agree_present) {
+                            VarFact merged{};
+                            merged.var_id        = f.var_id;
+                            merged.is_const      = agree_const;
+                            merged.known_present = agree_present;
+                            merged.const_val     = agree_const ? f.const_val : 0;
+                            merged.vn            = next_vn++;
+                            facts.push_back(merged);
+                        }
                     }
                 }
             }
@@ -1508,26 +1657,28 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
             if (auto* f = find_fact(id)) return f->vn;
             const uint32_t vn = next_vn++;
             if (facts.size() < 32u) {
-                facts.push_back(VarFact{id, false, 0, vn});
+                facts.push_back(VarFact{id, false, false, 0, vn});
             }
             return vn;
         };
         auto set_const = [&](uint16_t id, int32_t val) {
             if (auto* f = find_fact(id)) {
-                f->is_const  = true;
-                f->const_val = val;
-                f->vn        = next_vn++;
+                f->is_const      = true;
+                f->known_present = true;
+                f->const_val     = val;
+                f->vn            = next_vn++;
             } else if (facts.size() < 32u) {
-                facts.push_back(VarFact{id, true, val, next_vn++});
+                facts.push_back(VarFact{id, true, true, val, next_vn++});
             }
         };
         auto set_vn = [&](uint16_t id, uint32_t vn) {
             if (auto* f = find_fact(id)) {
-                f->is_const  = false;
-                f->const_val = 0;
-                f->vn        = vn;
+                f->is_const      = false;
+                f->known_present = true;
+                f->const_val     = 0;
+                f->vn            = vn;
             } else if (facts.size() < 32u) {
-                facts.push_back(VarFact{id, false, 0, vn});
+                facts.push_back(VarFact{id, false, true, 0, vn});
             }
         };
         auto find_holder = [&](uint32_t vn) -> int32_t {
@@ -1575,7 +1726,7 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                                 break;
                             }
                             if (auto* lf = find_fact(m.lhs_id)) {
-                                if (lf->vn == rf->vn) {
+                                if (lf->vn == rf->vn && lf->known_present) {
                                     dead[i] = 1u;
                                     break;
                                 }
@@ -1598,41 +1749,51 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                 case MOP_ROUND_IMM:
                 case MOP_MOD_IMM:
                 case MOP_SQRT: {
-                    if (auto* lf = find_fact(m.lhs_id)) {
-                        if (lf->is_const) {
-                            int32_t folded = lf->const_val;
-                            if (m.op == MOP_ADD_IMM) folded = eng::fixed::FixedAdd(folded, m.imm);
-                            else if (m.op == MOP_SUB_IMM) folded = eng::fixed::FixedSub(folded, m.imm);
-                            else if (m.op == MOP_MUL_IMM) folded = eng::fixed::FixedMul(folded, m.imm);
-                            else if (m.op == MOP_DIV_IMM) folded = eng::fixed::FixedDiv(folded, m.imm == 0 ? 1 : m.imm);
-                            else if (m.op == MOP_ROUND_IMM) folded = eng::fixed::FixedRound(folded, m.imm);
-                            else if (m.op == MOP_MOD_IMM) folded = eng::fixed::FixedMod(folded, m.imm);
-                            else if (m.op == MOP_SQRT) folded = eng::fixed::FixedSqrt(folded);
-                            m.op  = MOP_SET_IMM;
-                            m.imm = folded;
-                            set_const(m.lhs_id, folded);
-                            break;
+                    const bool div0_has_side_effect =
+                        (m.op == MOP_DIV_IMM && m.imm == 0 && m.div_fallback_eff != nullptr);
+                    if (!div0_has_side_effect) {
+                        if (auto* lf = find_fact(m.lhs_id)) {
+                            if (lf->is_const) {
+                                int32_t folded = lf->const_val;
+                                if (m.op == MOP_ADD_IMM) folded = eng::fixed::FixedAdd(folded, m.imm);
+                                else if (m.op == MOP_SUB_IMM) folded = eng::fixed::FixedSub(folded, m.imm);
+                                else if (m.op == MOP_MUL_IMM) folded = eng::fixed::FixedMul(folded, m.imm);
+                                else if (m.op == MOP_DIV_IMM) folded = eng::fixed::FixedDiv(folded, m.imm == 0 ? 1 : m.imm);
+                                else if (m.op == MOP_ROUND_IMM) folded = eng::fixed::FixedRound(folded, m.imm);
+                                else if (m.op == MOP_MOD_IMM) folded = eng::fixed::FixedMod(folded, m.imm);
+                                else if (m.op == MOP_SQRT) folded = eng::fixed::FixedSqrt(folded);
+                                m.op  = MOP_SET_IMM;
+                                m.imm = folded;
+                                set_const(m.lhs_id, folded);
+                                break;
+                            }
                         }
                     }
+                    const auto* lf_pre = find_fact(m.lhs_id);
+                    const bool lhs_known_present = (lf_pre != nullptr && lf_pre->known_present);
                     const uint32_t lvn = get_or_alloc_vn(m.lhs_id);
-                    if (same_tbl) {
+                    if (same_tbl && !div0_has_side_effect) {
                         if (const auto* ex = lookup_expr(m.op, lvn, 0u, m.imm)) {
                             const int32_t h = find_holder(ex->res_vn);
                             if (h >= 0) {
                                 if (static_cast<uint16_t>(h) == m.lhs_id) {
-                                    dead[i] = 1u;
+                                    if (lhs_known_present) {
+                                        dead[i] = 1u;
+                                        set_vn(m.lhs_id, ex->res_vn);
+                                        break;
+                                    }
                                 } else {
                                     m.op     = MOP_SET_VAR;
                                     m.rhs_id = static_cast<uint16_t>(h);
+                                    set_vn(m.lhs_id, ex->res_vn);
+                                    break;
                                 }
-                                set_vn(m.lhs_id, ex->res_vn);
-                                break;
                             }
                         }
                     }
                     const uint32_t rvn = next_vn++;
                     set_vn(m.lhs_id, rvn);
-                    if (same_tbl) record_expr(m.op, lvn, 0u, m.imm, rvn, m.lhs_id);
+                    if (same_tbl && !div0_has_side_effect) record_expr(m.op, lvn, 0u, m.imm, rvn, m.lhs_id);
                     break;
                 }
 
@@ -1643,7 +1804,10 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                 case MOP_MOD_VAR: {
                     if (same_tbl) {
                         // Strength-reduce var-op with known constant rhs to imm-op (and constant-fold if lhs const).
-                        if (auto* rf = find_fact(m.rhs_id); rf && rf->is_const) {
+                        // Soundness gate P0-2: never fold MOP_DIV_VAR(0) when div_fallback_eff has side effects.
+                        if (auto* rf = find_fact(m.rhs_id);
+                            rf && rf->is_const &&
+                            !(m.op == MOP_DIV_VAR && rf->const_val == 0 && m.div_fallback_eff != nullptr)) {
                             const int32_t c = rf->const_val;
                             if (m.op == MOP_ADD_VAR) m.op = MOP_ADD_IMM;
                             else if (m.op == MOP_SUB_VAR) m.op = MOP_SUB_IMM;
@@ -1651,7 +1815,9 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                             else if (m.op == MOP_DIV_VAR) m.op = MOP_DIV_IMM;
                             else if (m.op == MOP_MOD_VAR) m.op = MOP_MOD_IMM;
                             m.imm = (m.op == MOP_DIV_IMM && c == 0) ? 1 : c;
-                            if (auto* lf = find_fact(m.lhs_id); lf && lf->is_const) {
+                            auto* lf = find_fact(m.lhs_id);
+                            const bool lhs_known_present = (lf != nullptr && lf->known_present);
+                            if (lf && lf->is_const) {
                                 int32_t folded = lf->const_val;
                                 if (m.op == MOP_ADD_IMM) folded = eng::fixed::FixedAdd(folded, m.imm);
                                 else if (m.op == MOP_SUB_IMM) folded = eng::fixed::FixedSub(folded, m.imm);
@@ -1663,11 +1829,12 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                                 set_const(m.lhs_id, folded);
                                 break;
                             }
-                            if ((m.op == MOP_ADD_IMM || m.op == MOP_SUB_IMM) && m.imm == 0) {
+                            // Soundness gate P0-2: only elide numeric identities if lhs_id is already present/dirty.
+                            if (lhs_known_present && (m.op == MOP_ADD_IMM || m.op == MOP_SUB_IMM) && m.imm == 0) {
                                 dead[i] = 1u;
                                 break;
                             }
-                            if ((m.op == MOP_MUL_IMM || m.op == MOP_DIV_IMM) && m.imm == 1000) {
+                            if (lhs_known_present && (m.op == MOP_MUL_IMM || m.op == MOP_DIV_IMM) && m.imm == 1000) {
                                 dead[i] = 1u;
                                 break;
                             }
@@ -1684,6 +1851,8 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                             break;
                         }
 
+                        const auto* lf_pre = find_fact(m.lhs_id);
+                        const bool lhs_known_present = (lf_pre != nullptr && lf_pre->known_present);
                         const uint32_t lvn = get_or_alloc_vn(m.lhs_id);
                         const uint32_t rvn = get_or_alloc_vn(m.rhs_id);
                         // Unconditional identity: FixedSub(x, x) == 0 for all int32_t including INT32_MIN.
@@ -1697,13 +1866,17 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                             const int32_t h = find_holder(ex->res_vn);
                             if (h >= 0) {
                                 if (static_cast<uint16_t>(h) == m.lhs_id) {
-                                    dead[i] = 1u;
+                                    if (lhs_known_present) {
+                                        dead[i] = 1u;
+                                        set_vn(m.lhs_id, ex->res_vn);
+                                        break;
+                                    }
                                 } else {
                                     m.op     = MOP_SET_VAR;
                                     m.rhs_id = static_cast<uint16_t>(h);
+                                    set_vn(m.lhs_id, ex->res_vn);
+                                    break;
                                 }
-                                set_vn(m.lhs_id, ex->res_vn);
-                                break;
                             }
                         }
                         const uint32_t out_vn = next_vn++;
@@ -1993,6 +2166,10 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
                 case MOP_MUL_VAR:
                 case MOP_DIV_VAR:
                 case MOP_MOD_VAR: {
+                    if (m.op == MOP_DIV_VAR && m.div_fallback_eff != nullptr) {
+                        overflowed_budget = true;
+                        break;
+                    }
                     const uint32_t rec = get_read_ec(m.rhs_id, true);
                     auto* lt = get_track(m.lhs_id);
                     if (!lt || rec == UINT32_MAX) { overflowed_budget = true; break; }
@@ -2425,7 +2602,11 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count, bool direct_nat
 }
 
 JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_native_calls, BlockOptTier tier) {
-    if (!ops || count == 0 || count > 16384) return nullptr;
+    if (!ops || count == 0 || count > 65535u) return nullptr;
+    // Giant blocks (>16K ops) use O(N) MiniSsa linear pass to keep JIT compile time < 2 ms & low peak memory.
+    if (count > 16384u && tier != BlockOptTier::MiniSsa) {
+        tier = BlockOptTier::MiniSsa;
+    }
 
     std::vector<uint8_t> is_target(count + 1, 0);
     uintptr_t hint_anchor = 0u;
@@ -2619,20 +2800,47 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
                         break;
 
                     case MOP_DIV_IMM:
-                        a.EmitReadVar(false, m.lhs_id);
-                        a.EmitFixedDivImm(m.imm);
-                        a.EmitWriteVar(m.lhs_id);
+                        if (m.imm == 0 && m.div_fallback_eff != nullptr) {
+                            a.EmitCall5Helper(m.div_fallback_eff, static_cast<uint8_t>(kRtDivZero));
+                        } else {
+                            a.EmitReadVar(false, m.lhs_id);
+                            a.EmitFixedDivImm(m.imm);
+                            a.EmitWriteVar(m.lhs_id);
+                        }
                         break;
 
                     case MOP_DIV_VAR:
-                        a.EmitReadVar(true, m.rhs_id);
-                        a.B(0x89, 0xC7);
-                        a.B(0xB9); a.I32(1);
-                        a.B(0x85, 0xFF);
-                        a.B(0x0F, 0x44, 0xF9);
-                        a.EmitReadVar(false, m.lhs_id);
-                        a.EmitFixedDivNonZero();
-                        a.EmitWriteVar(m.lhs_id);
+                        if (m.div_fallback_eff != nullptr) {
+                            a.FlushPendingDirtyBits();
+                            a.InvalidateChunkCache();
+                            a.EmitReadVar(true, m.rhs_id);
+                            a.B(0x89, 0xC7);                         // mov edi, eax
+                            a.B(0x85, 0xFF);                         // test edi, edi
+                            a.B(0x0F, 0x85); size_t jnz_off = a.code.size(); a.I32(0); // jnz nonzero
+                            a.EmitCall5Helper(m.div_fallback_eff, static_cast<uint8_t>(kRtDivZero));
+                            a.B(0xE9); size_t jmp_done = a.code.size(); a.I32(0);      // jmp done
+                            size_t nz_pos = a.code.size();
+                            int32_t rel_nz = static_cast<int32_t>(nz_pos - (jnz_off + 4u));
+                            std::memcpy(a.code.data() + jnz_off, &rel_nz, 4u);
+                            a.InvalidateChunkCache();
+                            a.EmitReadVar(false, m.lhs_id);
+                            a.EmitFixedDivNonZero();
+                            a.EmitWriteVar(m.lhs_id);
+                            a.FlushPendingDirtyBits();
+                            a.InvalidateChunkCache();
+                            size_t done_pos = a.code.size();
+                            int32_t rel_done = static_cast<int32_t>(done_pos - (jmp_done + 4u));
+                            std::memcpy(a.code.data() + jmp_done, &rel_done, 4u);
+                        } else {
+                            a.EmitReadVar(true, m.rhs_id);
+                            a.B(0x89, 0xC7);
+                            a.B(0xB9); a.I32(1);
+                            a.B(0x85, 0xFF);
+                            a.B(0x0F, 0x44, 0xF9);
+                            a.EmitReadVar(false, m.lhs_id);
+                            a.EmitFixedDivNonZero();
+                            a.EmitWriteVar(m.lhs_id);
+                        }
                         break;
 
                     case MOP_ROUND_IMM:
@@ -2858,17 +3066,19 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
             if (!emit_body(false)) return nullptr;
         }
 
-        a.FinalizeColdSplit();
         if (a.overflowed) return nullptr;
 
         bool rel32_oor = false;
-        void* mem = CommitJitCode(
-            a.code.data(), a.code.size(), UnwindKind::Block,
+        void* mem = CommitJitCodeDualZone(
+            a.code.data(), a.code.size(),
+            a.cold.empty() ? nullptr : a.cold.data(), a.cold.size(),
+            a.hc_fixups.empty() ? nullptr : &a.hc_fixups,
+            UnwindKind::Block,
             a.abs_call_fixups.empty() ? nullptr : &a.abs_call_fixups,
             hint_anchor, &rel32_oor);
         if (mem) {
             g_jit_compiled.fetch_add(1, std::memory_order_relaxed);
-            g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+            g_jit_bytes.fetch_add(a.code.size() + a.cold.size(), std::memory_order_relaxed);
             return reinterpret_cast<JitBlockFn>(mem);
         }
         if (!rel32_oor) return nullptr;
@@ -3074,13 +3284,16 @@ JitFixedMulI64Fn CompileFixedMulScaleI64(int64_t scale) {
     a.B(0x49, 0x89, 0xD1);       // mov r9, rdx
     if (!a.EmitFixedMulScale(scale, true, cold_ov)) return nullptr;
     a.B(0xC3);                   // ret
-    a.FinalizeColdSplit();
     if (a.overflowed) return nullptr;
 
-    void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
+    void* mem = CommitJitCodeDualZone(
+        a.code.data(), a.code.size(),
+        a.cold.empty() ? nullptr : a.cold.data(), a.cold.size(),
+        a.hc_fixups.empty() ? nullptr : &a.hc_fixups,
+        UnwindKind::Leaf);
     if (!mem) return nullptr;
 
-    g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+    g_jit_bytes.fetch_add(a.code.size() + a.cold.size(), std::memory_order_relaxed);
     return reinterpret_cast<JitFixedMulI64Fn>(mem);
 }
 
@@ -3278,17 +3491,19 @@ JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
         a.B(0x5B);                   // pop rbx
         a.B(0xC3);                   // ret
 
-        a.FinalizeColdSplit();
         if (a.overflowed) return nullptr;
 
         bool rel32_oor = false;
-        void* mem = CommitJitCode(
-            a.code.data(), a.code.size(), UnwindKind::Formula,
+        void* mem = CommitJitCodeDualZone(
+            a.code.data(), a.code.size(),
+            a.cold.empty() ? nullptr : a.cold.data(), a.cold.size(),
+            a.hc_fixups.empty() ? nullptr : &a.hc_fixups,
+            UnwindKind::Formula,
             a.abs_call_fixups.empty() ? nullptr : &a.abs_call_fixups,
             hint_anchor, &rel32_oor);
         if (mem) {
             g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
-            g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+            g_jit_bytes.fetch_add(a.code.size() + a.cold.size(), std::memory_order_relaxed);
             return reinterpret_cast<JitFormulaFn>(mem);
         }
         if (!rel32_oor) return nullptr;
@@ -3793,17 +4008,19 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
         a.B(0x5B);                   // pop rbx
         a.B(0xC3);                   // ret
 
-        a.FinalizeColdSplit();
         if (a.overflowed) return nullptr;
 
         bool rel32_oor = false;
-        void* mem = CommitJitCode(
-            a.code.data(), a.code.size(), UnwindKind::Trig,
+        void* mem = CommitJitCodeDualZone(
+            a.code.data(), a.code.size(),
+            a.cold.empty() ? nullptr : a.cold.data(), a.cold.size(),
+            a.hc_fixups.empty() ? nullptr : &a.hc_fixups,
+            UnwindKind::Trig,
             a.abs_call_fixups.empty() ? nullptr : &a.abs_call_fixups,
             hint_anchor, &rel32_oor);
         if (mem) {
             g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
-            g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+            g_jit_bytes.fetch_add(a.code.size() + a.cold.size(), std::memory_order_relaxed);
             return reinterpret_cast<JitBoolTriggerFn>(mem);
         }
         if (!rel32_oor) return nullptr;
@@ -4195,17 +4412,19 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
             std::memcpy(a.code.data() + fx.disp32_off, &r32, 4u);
         }
 
-        a.FinalizeColdSplit();
         if (a.overflowed) return nullptr;
 
         bool rel32_oor = false;
-        void* mem = CommitJitCode(
-            a.code.data(), a.code.size(), UnwindKind::Trig,
+        void* mem = CommitJitCodeDualZone(
+            a.code.data(), a.code.size(),
+            a.cold.empty() ? nullptr : a.cold.data(), a.cold.size(),
+            a.hc_fixups.empty() ? nullptr : &a.hc_fixups,
+            UnwindKind::Trig,
             a.abs_call_fixups.empty() ? nullptr : &a.abs_call_fixups,
             hint_anchor, &rel32_oor);
         if (mem) {
             g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
-            g_jit_bytes.fetch_add(a.code.size(), std::memory_order_relaxed);
+            g_jit_bytes.fetch_add(a.code.size() + a.cold.size(), std::memory_order_relaxed);
             return reinterpret_cast<JitBoolTriggerFn>(mem);
         }
         if (!rel32_oor) return nullptr;
@@ -4238,6 +4457,12 @@ void ShutdownJit(bool process_terminating) noexcept {
         }
         delete[] slab->rf_arr;
         slab->rf_arr = nullptr;
+        if (slab->cold_grow_tbl && g_fn_rtl_del_gft) {
+            g_fn_rtl_del_gft(slab->cold_grow_tbl);
+            slab->cold_grow_tbl = nullptr;
+        }
+        delete[] slab->cold_rf_arr;
+        slab->cold_rf_arr = nullptr;
         eng::mem::FreeWxDualMap(slab->mem);
         delete slab;
     }

@@ -1,5 +1,8 @@
 #pragma once
-// Salsa red-green memoization with backdating early cutoff & DBSP incremental Z-set engine.
+// [DEPRECATED — P0-7] Legacy vector/sort-based Salsa + DBSP prototype.
+// Superseded by `dbsp_zero_alloc.h` (ckit::dbsp: zero-alloc TlsDeltaBumpLog, FlatIndexedZSet,
+// O(|dA|*degB + |dB|*degA) DbspBilinearJoinZeroAlloc, ClosedSourceIvmGuard, DbspBitMatrix3And).
+// Retained only for backwards-compatibility with legacy offline tests; DO NOT wire into new hot paths.
 
 #include <algorithm>
 #include <atomic>

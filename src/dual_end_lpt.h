@@ -27,6 +27,7 @@ public:
         std::memset(keys_, 0, sizeof(keys_));
         std::memset(vals_, 0, sizeof(vals_));
         std::memset(mads_, 0, sizeof(mads_));
+        std::memset(cusum_, 0, sizeof(cusum_));
     }
 
     [[nodiscard]] uint32_t Lookup(uintptr_t key) const noexcept {
@@ -86,12 +87,41 @@ public:
             if (k == key) {
                 const uint32_t prev = vals_[pos];
                 if (prev == 0u) {
-                    vals_[pos] = norm_sample;
-                    mads_[pos] = 0u;
+                    vals_[pos]  = norm_sample;
+                    mads_[pos]  = 0u;
+                    cusum_[pos] = 0u;
                 } else {
                     const uint64_t abs_dev = (norm_sample >= prev)
                         ? static_cast<uint64_t>(norm_sample - prev)
                         : static_cast<uint64_t>(prev - norm_sample);
+
+                    // CompactCusumQ4 (2B/key): rejects 1-tick spikes, triggers bumpless reset on 3-tick regime shifts.
+                    uint64_t scale = (static_cast<uint64_t>(mads_[pos]) * 5ULL) >> 2;
+                    const uint64_t floor_scale = (static_cast<uint64_t>(prev) >> 3) | 1ULL;
+                    if (scale < floor_scale) scale = floor_scale;
+                    uint8_t s_pos = static_cast<uint8_t>(cusum_[pos] & 0xFFu);
+                    uint8_t s_neg = static_cast<uint8_t>(cusum_[pos] >> 8);
+                    const uint64_t z_q4 = (abs_dev * 16ULL) / scale;
+                    const uint8_t inc = (z_q4 > 16ULL)
+                        ? static_cast<uint8_t>((std::min<uint64_t>)(z_q4 - 16ULL, 16ULL))
+                        : 0u;
+                    if (norm_sample >= prev) {
+                        const uint32_t np = static_cast<uint32_t>(s_pos) + static_cast<uint32_t>(inc);
+                        s_pos = (inc > 0u) ? static_cast<uint8_t>(np > 255u ? 255u : np) : static_cast<uint8_t>(s_pos >> 1);
+                        s_neg = static_cast<uint8_t>(s_neg >> 1);
+                    } else {
+                        const uint32_t nn = static_cast<uint32_t>(s_neg) + static_cast<uint32_t>(inc);
+                        s_neg = (inc > 0u) ? static_cast<uint8_t>(nn > 255u ? 255u : nn) : static_cast<uint8_t>(s_neg >> 1);
+                        s_pos = static_cast<uint8_t>(s_pos >> 1);
+                    }
+                    if (s_pos >= 48u || s_neg >= 48u) {
+                        vals_[pos]  = norm_sample;
+                        mads_[pos]  = norm_sample >> 3;
+                        cusum_[pos] = 0u;
+                        return;
+                    }
+                    cusum_[pos] = static_cast<uint16_t>(s_pos) | (static_cast<uint16_t>(s_neg) << 8);
+
                     const uint64_t next_mad = (static_cast<uint64_t>(mads_[pos]) * 7ULL + abs_dev) >> 3;
                     mads_[pos] = (next_mad > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(next_mad);
 
@@ -107,17 +137,19 @@ public:
                 return;
             }
             if (k == 0u) {
-                keys_[pos] = key;
-                vals_[pos] = norm_sample;
-                mads_[pos] = 0u;
+                keys_[pos]  = key;
+                vals_[pos]  = norm_sample;
+                mads_[pos]  = 0u;
+                cusum_[pos] = 0u;
                 return;
             }
             pos = (pos + 1u) & kMask;
         }
         // Probe window saturated: overwrite home slot so table never stalls.
-        keys_[first_slot] = key;
-        vals_[first_slot] = norm_sample;
-        mads_[first_slot] = 0u;
+        keys_[first_slot]  = key;
+        vals_[first_slot]  = norm_sample;
+        mads_[first_slot]  = 0u;
+        cusum_[first_slot] = 0u;
     }
 
 private:
@@ -135,6 +167,7 @@ private:
     uintptr_t keys_[kTableCap]{};
     uint32_t  vals_[kTableCap]{};
     uint32_t  mads_[kTableCap]{};
+    uint16_t  cusum_[kTableCap]{};
 };
 
 template <uint32_t kMaxItems = 1024u, uint32_t kMinItems = 9u, size_t kEwmaCap = 2048u>
@@ -146,6 +179,7 @@ public:
     static constexpr uint32_t kMaxCount         = kMaxItems;
     static constexpr uint32_t kMinCount         = kMinItems;
     static constexpr uint32_t kMaxStaticWorkers = 32u;
+    static constexpr size_t   kSlotMetricsStride = 64u;
 
     void SetHeteroConfig(uint32_t p_cores,
                          uint32_t e_cores,
@@ -219,10 +253,10 @@ public:
             const uint16_t idx   = tmp_[slot].orig_idx;
             perm_[slot]          = idx;
             slot_keys_[slot]     = item_keys[idx];
-            slot_est_cost_[slot] = tmp_[slot].cost;
-            slot_est_mad_[slot]  = tmp_[slot].mad;
-            slot_cycles_[slot]   = 0u;
-            slot_speed_q8_[slot] = EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8;
+            slot_est_cost_[slot]          = tmp_[slot].cost;
+            slot_est_mad_[slot]           = tmp_[slot].mad;
+            slot_metrics_[slot].cycles    = 0u;
+            slot_metrics_[slot].speed_q8  = EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8;
             prefix_cost_[slot + 1u] = prefix_cost_[slot] + static_cast<uint64_t>(tmp_[slot].cost);
             prefix_mad_[slot + 1u]  = prefix_mad_[slot]  + static_cast<uint64_t>(tmp_[slot].mad);
         }
@@ -246,9 +280,9 @@ public:
         ready_.store(false, std::memory_order_release);
         const uint32_t n = n_.load(std::memory_order_relaxed);
         for (uint32_t slot = 0u; slot < n; ++slot) {
-            const uint32_t cyc = slot_cycles_[slot];
+            const uint32_t cyc = slot_metrics_[slot].cycles;
             if (cyc != 0u) {
-                ewma_.Update(slot_keys_[slot], cyc, slot_speed_q8_[slot]);
+                ewma_.Update(slot_keys_[slot], cyc, slot_metrics_[slot].speed_q8);
             }
         }
         active_.store(false, std::memory_order_release);
@@ -348,11 +382,18 @@ public:
 
             if (apply_makespan_guard) {
                 const uint64_t rem_work = prefix_cost_[tail] - prefix_cost_[head];
+                // Q8 table of round(256 / sqrt(batch_len)) for batch_len in [0..16] (P0-6 sqrt(k) tail scaling).
+                static constexpr uint16_t kInvSqrtQ8[17] = {
+                    256u, 256u, 181u, 148u, 128u, 114u, 105u, 97u,
+                    91u,  85u,  81u,  77u,  74u,  71u,  68u,  66u, 64u
+                };
                 uint32_t accepted = 0u;
                 while (accepted < k) {
-                    const uint32_t batch_start = tail - 1u - accepted;
+                    const uint32_t batch_len   = accepted + 1u;
+                    const uint32_t batch_start = tail - batch_len;
                     const uint64_t cand_cost   = prefix_cost_[tail] - prefix_cost_[batch_start];
-                    const uint64_t cand_mad    = prefix_mad_[tail]  - prefix_mad_[batch_start];
+                    const uint64_t raw_mad     = prefix_mad_[tail]  - prefix_mad_[batch_start];
+                    const uint64_t cand_mad    = (raw_mad * static_cast<uint64_t>(kInvSqrtQ8[batch_len]) + 128ULL) >> 8;
                     if (!PassesMakespanGuard(cand_cost, cand_mad, rem_work, spd)) {
                         break;
                     }
@@ -475,10 +516,11 @@ public:
     void RecordSlotCycles(int32_t slot,
                           uint64_t cycles,
                           uint32_t core_speed_scale_q8 = EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8) noexcept {
-        slot_cycles_[slot]   = (cycles > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(cycles);
-        slot_speed_q8_[slot] = (core_speed_scale_q8 != 0u)
-                                   ? static_cast<uint16_t>(core_speed_scale_q8 > 65535u ? 65535u : core_speed_scale_q8)
-                                   : static_cast<uint16_t>(EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8);
+        SlotMetrics& m = slot_metrics_[slot];
+        m.cycles   = (cycles > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(cycles);
+        m.speed_q8 = (core_speed_scale_q8 != 0u)
+                         ? static_cast<uint16_t>(core_speed_scale_q8 > 65535u ? 65535u : core_speed_scale_q8)
+                         : static_cast<uint16_t>(EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8);
     }
 
     void ResetHistoryIfIdle() noexcept {
@@ -496,6 +538,13 @@ private:
         uint16_t orig_idx;
     };
 
+    struct alignas(64) SlotMetrics {
+        uint32_t cycles   = 0u;
+        uint16_t speed_q8 = EwmaCostTable<kEwmaCap>::kDefaultSpeedQ8;
+        uint16_t pad0     = 0u;
+    };
+    static_assert(sizeof(SlotMetrics) == kSlotMetricsStride, "SlotMetrics must occupy its own 64B cache line");
+
     struct alignas(64) WorkerSlice {
         std::atomic<uint64_t> bounds{0ULL}; // {tail:32, head:32} indexing static_order_[]
         uint32_t              is_e_core{0u};
@@ -503,7 +552,7 @@ private:
         uint32_t              slice_end{0u};
     };
 
-    // Cantelli tail guard: ((item_cost + 2 * item_mad) * 256) / spd <= t_lb.
+    // Vysochanskij-Petunin robust tail guard: kappa_0 * sigma_est = 2.50 * 1.25 * MAD = (25/8) * MAD (P0-6).
     [[nodiscard]] bool PassesMakespanGuard(uint64_t item_cost,
                                            uint64_t item_mad,
                                            uint64_t rem_work,
@@ -514,7 +563,7 @@ private:
         const uint64_t eff_cap_q8 =
             static_cast<uint64_t>(EffPCores()) * 256ULL + static_cast<uint64_t>(EffECores()) * spd;
         const uint64_t t_lb      = (rem_work * 256ULL) / (eff_cap_q8 ? eff_cap_q8 : 256ULL);
-        const uint64_t tail_cost = item_cost + 2ULL * item_mad;
+        const uint64_t tail_cost = item_cost + ((item_mad * 25ULL + 4ULL) >> 3);
         const uint64_t e_time    = (tail_cost * 256ULL) / spd;
         return e_time <= t_lb;
     }
@@ -681,8 +730,6 @@ private:
     uintptr_t                         slot_keys_[kMaxItems]{};
     uint32_t                          slot_est_cost_[kMaxItems]{};
     uint32_t                          slot_est_mad_[kMaxItems]{};
-    uint32_t                          slot_cycles_[kMaxItems]{};
-    uint16_t                          slot_speed_q8_[kMaxItems]{};
     uint64_t                          prefix_cost_[kMaxItems + 1u]{};
     uint64_t                          prefix_mad_[kMaxItems + 1u]{};
     uint16_t                          static_order_[kMaxItems]{};
@@ -690,6 +737,7 @@ private:
     uint8_t                           best_assign_[kMaxItems]{};
     uint8_t                           trial_assign_[kMaxItems]{};
     SortItem                          tmp_[kMaxItems]{};
+    alignas(64) SlotMetrics           slot_metrics_[kMaxItems]{};
     WorkerSlice                       slices_[kMaxStaticWorkers]{};
     EwmaCostTable<kEwmaCap>           ewma_{};
 };

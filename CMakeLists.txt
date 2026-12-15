@@ -33,6 +33,7 @@ add_library(clausewitz_kit STATIC
     src/save_pipeline_bridge.cpp
     src/vfs_dir_index.cpp
     src/deferred_checksum.cpp
+    src/merkle_crc_pclmul.cpp
 )
 if(TARGET zlibstatic)
     target_sources(clausewitz_kit PRIVATE src/zlib_ng_bridge.cpp)

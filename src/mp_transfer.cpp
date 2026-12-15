@@ -58,8 +58,14 @@ uint32_t ComputeInitialWindow(int32_t chunk_size,
                                : pol.nakama_max_window;
     if (max_w <= 1u || chunk_size <= 0) return 1u;
 
-    const size_t wire_per_chunk = EstimateBase64WireBytes(static_cast<size_t>(chunk_size));
-    uint32_t by_bytes = static_cast<uint32_t>(pol.max_in_flight_wire_bytes / (wire_per_chunk > 0u ? wire_per_chunk : 1u));
+    const size_t wire_per_chunk = pol.wire_is_base64
+                                      ? EstimateBase64WireBytes(static_cast<size_t>(chunk_size))
+                                      : (static_cast<size_t>(chunk_size) + 256u);
+    uint32_t budget = pol.max_in_flight_wire_bytes;
+    if (transport == TransportKind::SteamP2P && pol.steam_max_in_flight_wire_bytes > 0u) {
+        budget = (std::min)(budget, pol.steam_max_in_flight_wire_bytes);
+    }
+    uint32_t by_bytes = static_cast<uint32_t>(budget / (wire_per_chunk > 0u ? wire_per_chunk : 1u));
     if (by_bytes < 1u) by_bytes = 1u;
     return (by_bytes < max_w) ? by_bytes : max_w;
 }

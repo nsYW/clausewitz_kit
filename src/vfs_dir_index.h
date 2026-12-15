@@ -136,13 +136,14 @@ private:
     uint64_t                 indexed_files_ = 0u;
     uint64_t                 indexed_dirs_  = 0u;
 
-    std::atomic<bool>             frozen_{false};
-    std::atomic<bool>             dirty_{false};
-    std::atomic<bool>             has_invalidations_{false};
-    mutable std::atomic<uint64_t> hits_{0u};
-    mutable std::atomic<uint64_t> definite_negatives_{0u};
-    mutable std::atomic<uint64_t> dynamic_bypasses_{0u};
-    std::atomic<uint64_t>         invalidations_{0u};
+    alignas(64) std::atomic<bool>             frozen_{false};
+    std::atomic<bool>                         dirty_{false};
+    std::atomic<bool>                         has_invalidations_{false};
+
+    alignas(64) mutable std::atomic<uint64_t> hits_{0u};
+    alignas(64) mutable std::atomic<uint64_t> definite_negatives_{0u};
+    alignas(64) mutable std::atomic<uint64_t> dynamic_bypasses_{0u};
+    alignas(64) std::atomic<uint64_t>         invalidations_{0u};
 };
 
 } // namespace ckit::vfs
