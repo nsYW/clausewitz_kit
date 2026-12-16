@@ -57,6 +57,13 @@ inline bool IsVtableCandidate(const sig_engine::PeView& pe, uint32_t rva) {
     return pe.ReadPtrRva(rva, fn0) && pe.IsTextRva(fn0, 1);
 }
 
+inline size_t AvailTextBytes(const sig_engine::PeView& pe, uint32_t rva) noexcept {
+    if (pe.text.ContainsRva(rva, 1u)) {
+        return static_cast<size_t>((pe.text.va + pe.text.SpanSize()) - rva);
+    }
+    return 0u;
+}
+
 uint32_t ExtractVtblFromBlock(const sig_engine::PeView& pe, uint32_t start_rva, int depth) {
     if (depth > 2 || !pe.IsTextRva(start_rva, 1)) return 0;
 
@@ -68,7 +75,8 @@ uint32_t ExtractVtblFromBlock(const sig_engine::PeView& pe, uint32_t start_rva, 
     for (int step = 0; step < 45 && pc < limit; ++step) {
         const uint8_t* p = pe.RvaToPtr(pc, 1);
         if (!p) break;
-        const size_t avail = std::min<size_t>(15u, static_cast<size_t>(pe.size_of_image - pc));
+        const size_t avail = std::min<size_t>(15u, AvailTextBytes(pe, pc));
+        if (avail == 0u) break;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p, avail);
         if (ins.len == 0) break;
 
@@ -369,8 +377,10 @@ uint32_t EvalFactoryForToken(const sig_engine::PeView& pe,
     for (int step = 0; step < 120; ++step) {
         if (!pe.IsTextRva(pc, 1)) return 0;
         const uint8_t* p = pe.RvaToPtr(pc, 1);
-        const size_t avail = static_cast<size_t>(pe.size_of_image - pc);
-        const sig_x64::InsnInfo info = sig_x64::DecodeInsn(p, avail < 15 ? avail : 15);
+        if (!p) return 0;
+        const size_t avail = AvailTextBytes(pe, pc);
+        if (avail == 0u) return 0;
+        const sig_x64::InsnInfo info = sig_x64::DecodeInsn(p, avail < 15u ? avail : 15u);
         if (info.len == 0) return 0;
 
         const uint32_t npc = pc + info.len;

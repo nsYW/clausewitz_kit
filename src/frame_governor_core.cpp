@@ -49,8 +49,7 @@ void GovernorCore::P2Quantile95::Observe(float x) noexcept {
         ++n[i];
     }
 
-    // Exponential forgetting cap (P0-6): keep effective window ~128-256 frames so early-game spikes decay cleanly.
-    if (n[4] >= 128u) {
+    if (n[4] >= 512u) {
         n[0] = 1u;
         for (uint32_t i = 1u; i < 5u; ++i) {
             uint32_t scaled = (n[i] + 1u) >> 1;
@@ -174,16 +173,25 @@ void GovernorCore::Init(const GovernorPolicy& policy) {
     imc_initialized_ = false;
     p2_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
-    fg_cache_last_ms_bits_.store(0u, std::memory_order_relaxed);
+    fg_cache_packed_.store(0ULL, std::memory_order_relaxed);
     last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
-    fg_cache_val_.store(true, std::memory_order_relaxed);
-    fg_cache_valid_.store(false, std::memory_order_relaxed);
 }
 
 double GovernorCore::NowMs() const noexcept {
     LARGE_INTEGER li{};
     QueryPerformanceCounter(&li);
-    return static_cast<double>(li.QuadPart) * qpc_to_ms_;
+    double to_ms = qpc_to_ms_;
+    if (!(to_ms > 0.0)) {
+        int64_t freq = qpc_freq_;
+        if (freq <= 0) {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            freq = f.QuadPart;
+        }
+        if (freq <= 0) return 0.0;
+        to_ms = 1000.0 / static_cast<double>(freq);
+    }
+    return static_cast<double>(li.QuadPart) * to_ms;
 }
 
 uint64_t GovernorCore::NowUs() const noexcept {
@@ -202,8 +210,9 @@ uint64_t GovernorCore::NowUs() const noexcept {
 }
 
 void GovernorCore::NotifySimActive() noexcept {
-    if (qpc_to_ms_ > 0.0) {
-        last_sim_active_ms_bits_.store(DoubleToBits(NowMs()), std::memory_order_relaxed);
+    const double now = NowMs();
+    if (now > 0.0) {
+        last_sim_active_ms_bits_.store(DoubleToBits(now), std::memory_order_relaxed);
     }
 }
 
@@ -212,8 +221,9 @@ void GovernorCore::NotifySimActiveAt(double now_ms) noexcept {
 }
 
 void GovernorCore::NotifyRenderCompleted() noexcept {
-    if (qpc_to_ms_ > 0.0) {
-        last_render_ms_bits_.store(DoubleToBits(NowMs()), std::memory_order_relaxed);
+    const double now = NowMs();
+    if (now > 0.0) {
+        last_render_ms_bits_.store(DoubleToBits(now), std::memory_order_relaxed);
     }
 }
 
@@ -254,8 +264,7 @@ uint32_t GovernorCore::GetInputIdleMs() const noexcept {
     LASTINPUTINFO lii{};
     lii.cbSize = sizeof(lii);
     if (!GetLastInputInfo(&lii)) return 0xFFFFFFFFu;
-    const int32_t diff = static_cast<int32_t>(GetTickCount() - lii.dwTime);
-    return (diff < 0) ? 0u : static_cast<uint32_t>(diff);
+    return static_cast<uint32_t>(GetTickCount()) - static_cast<uint32_t>(lii.dwTime);
 }
 
 bool GovernorCore::IsProcessForeground(bool fallback_val) const noexcept {
@@ -268,17 +277,20 @@ bool GovernorCore::IsProcessForeground(bool fallback_val) const noexcept {
 }
 
 bool GovernorCore::IsGameForegroundCached(double now_ms, double cache_ms) noexcept {
-    if (fg_cache_valid_.load(std::memory_order_acquire) && cache_ms > 0.0) {
-        const double last_ms = BitsToDouble(fg_cache_last_ms_bits_.load(std::memory_order_relaxed));
-        const double dt = now_ms - last_ms;
-        if (dt >= 0.0 && dt < cache_ms) {
-            return fg_cache_val_.load(std::memory_order_relaxed);
+    const uint64_t cur_ms = (now_ms > 0.0) ? static_cast<uint64_t>(now_ms) : 0ULL;
+    if (cache_ms > 0.0) {
+        const uint64_t packed = fg_cache_packed_.load(std::memory_order_acquire);
+        if (packed != 0ULL) {
+            const uint64_t cached_ms = (packed >> 1u) - 1ULL;
+            if (cur_ms >= cached_ms && static_cast<double>(cur_ms - cached_ms) < cache_ms) {
+                return (packed & 1ULL) != 0ULL;
+            }
         }
     }
     const bool is_fg = IsProcessForeground(false);
-    fg_cache_last_ms_bits_.store(DoubleToBits(now_ms), std::memory_order_relaxed);
-    fg_cache_val_.store(is_fg, std::memory_order_relaxed);
-    fg_cache_valid_.store(true, std::memory_order_release);
+    const uint64_t stored_ms = (cur_ms < 0x7FFFFFFFFFFFFFFEULL) ? (cur_ms + 1ULL) : 0x7FFFFFFFFFFFFFFFULL;
+    const uint64_t packed = (stored_ms << 1u) | (is_fg ? 1ULL : 0ULL);
+    fg_cache_packed_.store(packed, std::memory_order_release);
     return is_fg;
 }
 
@@ -686,10 +698,8 @@ void GovernorCore::reset_pacing_telemetry() noexcept {
     imc_initialized_ = false;
     p2_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
-    fg_cache_last_ms_bits_.store(0u, std::memory_order_relaxed);
+    fg_cache_packed_.store(0ULL, std::memory_order_relaxed);
     last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
-    fg_cache_val_.store(true, std::memory_order_relaxed);
-    fg_cache_valid_.store(false, std::memory_order_relaxed);
 }
 
 }

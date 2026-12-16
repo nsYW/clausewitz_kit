@@ -10,6 +10,7 @@
 #include "x64_len_dec.h"
 
 #include <cstring>
+#include <memory>
 #include <new>
 #include <utility>
 
@@ -76,11 +77,83 @@ bool Utf8ToWide(const char* src, std::wstring& out) {
     return MultiByteToWideChar(CP_UTF8, 0, src, -1, out.data(), n) == n;
 }
 
+std::atomic<uint64_t> g_sync_fallback_seq{0u};
+
+bool IsDllShutdownInProgress() noexcept {
+    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
+    const HMODULE h_ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!h_ntdll) return false;
+    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+        GetProcAddress(h_ntdll, "RtlDllShutdownInProgress"));
+    return fn != nullptr && fn() != 0;
+}
+
 void EnsureParentDirExistsW(const std::wstring& file_path) {
-    const size_t slash = file_path.rfind(L'\\');
-    if (slash == std::wstring::npos || slash <= 2u) return;
-    std::wstring dir = file_path.substr(0u, slash);
-    CreateDirectoryW(dir.c_str(), nullptr);
+    const size_t last_slash = file_path.rfind(L'\\');
+    if (last_slash == std::wstring::npos || last_slash <= 2u) return;
+    size_t pos = 0u;
+    if (file_path.size() >= 3u && file_path[1] == L':' && file_path[2] == L'\\') {
+        pos = 3u;
+    } else if (file_path.size() >= 2u && file_path[0] == L'\\' && file_path[1] == L'\\') {
+        pos = file_path.find(L'\\', 2u);
+        if (pos == std::wstring::npos) return;
+        pos = file_path.find(L'\\', pos + 1u);
+        if (pos == std::wstring::npos) return;
+        ++pos;
+    }
+    while (pos <= last_slash) {
+        const size_t next = file_path.find(L'\\', pos);
+        if (next == std::wstring::npos || next > last_slash) break;
+        if (next > 2u) {
+            std::wstring dir = file_path.substr(0u, next);
+            CreateDirectoryW(dir.c_str(), nullptr);
+        }
+        pos = next + 1u;
+    }
+}
+
+bool WriteAtomicDirectW(const std::wstring& target_path, const uint8_t* data, size_t len) noexcept {
+    if (target_path.empty() || (len > 0u && !data)) return false;
+    try {
+        EnsureParentDirExistsW(target_path);
+        const uint64_t seq = g_sync_fallback_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const std::wstring tmp_path =
+            target_path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+            std::to_wstring(seq) + L".tmp_sync";
+        HANDLE hf = CreateFileW(
+            tmp_path.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+
+        constexpr DWORD kChunkBytes = 64u * 1024u * 1024u;
+        size_t off = 0u;
+        bool write_ok = true;
+        while (off < len) {
+            const size_t rem = len - off;
+            const DWORD to_write = (rem > kChunkBytes) ? kChunkBytes : static_cast<DWORD>(rem);
+            DWORD written = 0u;
+            if (!WriteFile(hf, data + off, to_write, &written, nullptr) || written == 0u) {
+                write_ok = false;
+                break;
+            }
+            off += static_cast<size_t>(written);
+        }
+        if (write_ok) {
+            FlushFileBuffers(hf);
+        }
+        CloseHandle(hf);
+        if (!write_ok) {
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
@@ -359,7 +432,7 @@ PhysfsAsyncSaveSpool::PhysfsAsyncSaveSpool(size_t max_queue_depth) noexcept
 }
 
 PhysfsAsyncSaveSpool::~PhysfsAsyncSaveSpool() {
-    Shutdown(false);
+    Shutdown(IsDllShutdownInProgress());
 }
 
 void PhysfsAsyncSaveSpool::ConfigureLimits(size_t max_spool_bytes,
@@ -405,11 +478,14 @@ bool PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(const char* write_dir_utf8,
     if (!write_dir_utf8 || !write_dir_utf8[0] || !rel_fname_utf8 || !rel_fname_utf8[0]) {
         return false;
     }
-    // Reject path traversal and illegal Win32 filename characters in the relative path.
     size_t rlen = 0u;
     for (const char* p = rel_fname_utf8; *p; ++p) {
         if (*p == ':' || *p == '*' || *p == '?') return false;
-        if (p[0] == '.' && p[1] == '.') return false;
+        if (p[0] == '.' && p[1] == '.') {
+            const bool left_sep = (p == rel_fname_utf8) || (p[-1] == '/' || p[-1] == '\\');
+            const bool right_sep = (p[2] == '\0' || p[2] == '/' || p[2] == '\\');
+            if (left_sep && right_sep) return false;
+        }
         ++rlen;
         if (rlen > 1024u) return false;
     }
@@ -590,30 +666,70 @@ int PhysfsAsyncSaveSpool::CloseSpoolHandle(void* handle) {
     bool ok = false;
     const uint64_t nbytes = static_cast<uint64_t>(h->buf.size());
     if (!h->overflowed) {
-        eng::save::ShardedSavePayload payload{};
-        payload.shards.resize(1u);
-        payload.shards[0].bytes       = std::move(h->buf);
-        payload.shards[0].start_index = 0u;
-        payload.shards[0].end_index   = 1u;
-
-        eng::save::SaveCommitRequest req{};
-        req.target_path = std::move(h->target_path);
-        req.payload     = std::move(payload);
-        req.mode        = eng::save::SaveCommitMode::AsyncBackground;
-
-        pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
-        std::atomic<uint32_t>* pending_ptr = &pending_commits_;
-        req.on_complete = [pending_ptr](bool, uint64_t) noexcept {
-            pending_ptr->fetch_sub(1u, std::memory_order_release);
+        struct SyncFallbackCtx {
+            std::atomic<bool> in_submit{true};
+            DWORD             submit_tid   = 0u;
+            std::wstring      target_path;
+            const uint8_t*    data         = nullptr;
+            size_t            size         = 0u;
+            bool              fallback_ran = false;
+            bool              fallback_ok  = false;
         };
 
-        // AsyncCommitSpool::submit invokes on_complete(false, 0) on every failure path.
-        ok = spool_.submit(std::move(req));
-        if (ok) {
-            spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
-            spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
-        } else {
+        std::shared_ptr<SyncFallbackCtx> fb_ctx;
+        try {
+            fb_ctx = std::make_shared<SyncFallbackCtx>();
+            fb_ctx->submit_tid  = GetCurrentThreadId();
+            fb_ctx->target_path = h->target_path;
+            fb_ctx->data        = h->buf.data();
+            fb_ctx->size        = h->buf.size();
+        } catch (...) {
+            fb_ctx.reset();
+        }
+
+        if (!fb_ctx) {
             sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+            ok = WriteAtomicDirectW(h->target_path, h->buf.data(), h->buf.size());
+            if (ok) {
+                spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
+                spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+            }
+        } else {
+            eng::save::ShardedSavePayload payload{};
+            payload.shards.resize(1u);
+            payload.shards[0].bytes       = std::move(h->buf);
+            payload.shards[0].start_index = 0u;
+            payload.shards[0].end_index   = 1u;
+
+            eng::save::SaveCommitRequest req{};
+            req.target_path = std::move(h->target_path);
+            req.payload     = std::move(payload);
+            req.mode        = eng::save::SaveCommitMode::AsyncBackground;
+
+            pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
+            std::atomic<uint32_t>* pending_ptr = &pending_commits_;
+            req.on_complete = [pending_ptr, fb_ctx](bool commit_ok, uint64_t) noexcept {
+                if (!commit_ok && fb_ctx->in_submit.load(std::memory_order_acquire) &&
+                    GetCurrentThreadId() == fb_ctx->submit_tid) {
+                    fb_ctx->fallback_ran = true;
+                    fb_ctx->fallback_ok = WriteAtomicDirectW(fb_ctx->target_path, fb_ctx->data, fb_ctx->size);
+                }
+                pending_ptr->fetch_sub(1u, std::memory_order_release);
+            };
+
+            ok = spool_.submit(std::move(req));
+            fb_ctx->in_submit.store(false, std::memory_order_release);
+            if (ok) {
+                spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
+                spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+            } else {
+                sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+                if (fb_ctx->fallback_ran && fb_ctx->fallback_ok) {
+                    ok = true;
+                    spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
+                    spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+                }
+            }
         }
     }
     delete h;
@@ -740,23 +856,29 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     if (cfg.hook_win32_file_barriers) {
         const uintptr_t move_slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "MoveFileExW");
         void* pre_move = nullptr;
-        if (move_slot && eng::patch::SafeReadBytes(move_slot, &pre_move, sizeof(pre_move)) && pre_move) {
+        if (move_slot && eng::patch::SafeReadBytes(move_slot, &pre_move, sizeof(pre_move)) &&
+            pre_move && pre_move != reinterpret_cast<void*>(&DetourMoveFileExW)) {
             g_orig_move_file_ex_w.store(reinterpret_cast<FnMoveFileExW>(pre_move), std::memory_order_release);
             void* iat_orig = pre_move;
             if (eng::patch::InstallIatHook("CKIT_IAT_MoveFileExW_bar", host_base, "kernel32.dll", "MoveFileExW",
                                            reinterpret_cast<void*>(&DetourMoveFileExW), &iat_orig, true)) {
-                if (iat_orig) g_orig_move_file_ex_w.store(reinterpret_cast<FnMoveFileExW>(iat_orig), std::memory_order_release);
+                if (iat_orig && iat_orig != reinterpret_cast<void*>(&DetourMoveFileExW)) {
+                    g_orig_move_file_ex_w.store(reinterpret_cast<FnMoveFileExW>(iat_orig), std::memory_order_release);
+                }
                 ++hooks;
             }
         }
         const uintptr_t del_slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "DeleteFileW");
         void* pre_del = nullptr;
-        if (del_slot && eng::patch::SafeReadBytes(del_slot, &pre_del, sizeof(pre_del)) && pre_del) {
+        if (del_slot && eng::patch::SafeReadBytes(del_slot, &pre_del, sizeof(pre_del)) &&
+            pre_del && pre_del != reinterpret_cast<void*>(&DetourDeleteFileW)) {
             g_orig_delete_file_w.store(reinterpret_cast<FnDeleteFileW>(pre_del), std::memory_order_release);
             void* iat_orig = pre_del;
             if (eng::patch::InstallIatHook("CKIT_IAT_DeleteFileW_bar", host_base, "kernel32.dll", "DeleteFileW",
                                            reinterpret_cast<void*>(&DetourDeleteFileW), &iat_orig, true)) {
-                if (iat_orig) g_orig_delete_file_w.store(reinterpret_cast<FnDeleteFileW>(iat_orig), std::memory_order_release);
+                if (iat_orig && iat_orig != reinterpret_cast<void*>(&DetourDeleteFileW)) {
+                    g_orig_delete_file_w.store(reinterpret_cast<FnDeleteFileW>(iat_orig), std::memory_order_release);
+                }
                 ++hooks;
             }
         }

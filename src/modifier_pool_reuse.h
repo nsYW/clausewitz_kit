@@ -50,8 +50,19 @@ class ModifierResetBuffer {
     }
 
     static bool default_is_all_zero() noexcept {
-        static const bool kZero = check_default_is_all_zero();
-        return kZero;
+        if constexpr (!std::is_trivially_copyable_v<SlotT>) {
+            return false;
+        } else if constexpr (std::is_arithmetic_v<SlotT> || std::is_enum_v<SlotT> || std::is_pointer_v<SlotT>) {
+            return true;
+        } else {
+            static std::atomic<int> s_state{-1};
+            int v = s_state.load(std::memory_order_acquire);
+            if (v < 0) {
+                v = check_default_is_all_zero() ? 1 : 0;
+                s_state.store(v, std::memory_order_release);
+            }
+            return v != 0;
+        }
     }
 
     void mark_dirty(size_t idx) noexcept {

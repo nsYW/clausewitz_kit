@@ -108,6 +108,18 @@ size_t ScanFunctionAllChunksAob(const sig_engine::PeView& pe,
     return total;
 }
 
+inline size_t AvailCodeBytes(const sig_engine::PeView& pe, uint32_t rva) noexcept {
+    if (pe.text.ContainsRva(rva, 1u)) {
+        return static_cast<size_t>((pe.text.va + pe.text.SpanSize()) - rva);
+    }
+    for (const auto& s : pe.all_sections) {
+        if (s.ContainsRva(rva, 1u)) {
+            return static_cast<size_t>((s.va + s.SpanSize()) - rva);
+        }
+    }
+    return 0u;
+}
+
 uint32_t ResolvePrimaryFnRva(const sig_engine::PeView& pe, uint32_t rva, uint32_t fallback_fn) noexcept {
     uint32_t prim = 0u, cb = 0u, ce = 0u;
     if (pe.LookupPrimaryFunction(rva, prim, cb, ce)) return prim;
@@ -134,6 +146,7 @@ void SolveTable(const sig_engine::PeView& pe_in,
     st = SolveStats{};
     sym_rvas.assign(v.sym_count, 0u);
     off_vals.assign(v.off_count, 0u);
+    if (!pe_in.valid) return;
     std::vector<uint32_t> fn_rvas(v.fn_node_count, 0u);
     std::vector<uint8_t>  off_overridden;
 
@@ -585,36 +598,43 @@ void SolveTable(const sig_engine::PeView& pe_in,
     if (v.root_entry_count > 0 && v.root_entry_aobs && v.pat_blob && v.mask_blob) {
         sig_engine::MultiAobScanner scanner;
         scanner.Reserve(v.root_entry_count);
+        std::vector<size_t> desc_idx;
+        desc_idx.reserve(v.root_entry_count);
         for (size_t i = 0; i < v.root_entry_count; ++i) {
             const auto& d = v.root_entry_aobs[i];
+            if (d.fn_id >= fn_rvas.size() || fn_rvas[d.fn_id] != 0u) continue;
+            const size_t before = scanner.PatternCount();
             scanner.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
+            if (scanner.PatternCount() > before) desc_idx.push_back(i);
         }
-        std::vector<sig_engine::AobHitList> hits;
-        scanner.ScanEntryPatterns(pe, hits);
-        std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
-        std::vector<uint32_t> aw_fn_ids;
-        for (size_t i = 0; i < hits.size() && i < v.root_entry_count; ++i) {
-            const auto& h = hits[i];
-            if (h.hit_count == 1u) {
-                if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
-            } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
-                const auto& d = v.root_entry_aobs[i];
-                sig_engine::AutoWildcardBatchItem it{};
-                it.pat = v.pat_blob + d.blob_off;
-                it.existing_mask = v.mask_blob + d.blob_off;
-                it.len = d.len;
-                aw_items.push_back(it);
-                aw_fn_ids.push_back(d.fn_id);
+        if (!desc_idx.empty()) {
+            std::vector<sig_engine::AobHitList> hits;
+            scanner.ScanEntryPatterns(pe, hits);
+            std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+            std::vector<uint32_t> aw_fn_ids;
+            for (size_t k = 0; k < hits.size() && k < desc_idx.size(); ++k) {
+                const auto& h = hits[k];
+                const auto& d = v.root_entry_aobs[desc_idx[k]];
+                if (h.hit_count == 1u) {
+                    if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+                } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                    sig_engine::AutoWildcardBatchItem it{};
+                    it.pat = v.pat_blob + d.blob_off;
+                    it.existing_mask = v.mask_blob + d.blob_off;
+                    it.len = d.len;
+                    aw_items.push_back(it);
+                    aw_fn_ids.push_back(d.fn_id);
+                }
             }
-        }
-        if (!aw_items.empty()) {
-            sig_engine::BatchResolveAutoWildcardMisses(
-                pe, aw_items.data(), aw_items.size(),
-                sig_engine::AutoWildcardScanMode::EntryFirstThenText);
-            for (size_t k = 0; k < aw_items.size(); ++k) {
-                if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
-                    const uint32_t fid = aw_fn_ids[k];
-                    if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+            if (!aw_items.empty()) {
+                sig_engine::BatchResolveAutoWildcardMisses(
+                    pe, aw_items.data(), aw_items.size(),
+                    sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+                for (size_t k = 0; k < aw_items.size(); ++k) {
+                    if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                        const uint32_t fid = aw_fn_ids[k];
+                        if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                    }
                 }
             }
         }
@@ -623,36 +643,43 @@ void SolveTable(const sig_engine::PeView& pe_in,
     if (v.root_body_count > 0 && v.root_body_aobs && v.pat_blob && v.mask_blob) {
         sig_engine::MultiAobScanner bscan;
         bscan.Reserve(v.root_body_count);
+        std::vector<size_t> desc_idx;
+        desc_idx.reserve(v.root_body_count);
         for (size_t i = 0; i < v.root_body_count; ++i) {
             const auto& d = v.root_body_aobs[i];
+            if (d.fn_id >= fn_rvas.size() || fn_rvas[d.fn_id] != 0u) continue;
+            const size_t before = bscan.PatternCount();
             bscan.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
+            if (bscan.PatternCount() > before) desc_idx.push_back(i);
         }
-        std::vector<sig_engine::AobHitList> bhits;
-        bscan.ScanBodyPatterns(pe, bhits);
-        std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
-        std::vector<uint32_t> aw_fn_ids;
-        for (size_t i = 0; i < bhits.size() && i < v.root_body_count; ++i) {
-            const auto& h = bhits[i];
-            if (h.hit_count == 1u) {
-                if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
-            } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
-                const auto& d = v.root_body_aobs[i];
-                sig_engine::AutoWildcardBatchItem it{};
-                it.pat = v.pat_blob + d.blob_off;
-                it.existing_mask = v.mask_blob + d.blob_off;
-                it.len = d.len;
-                aw_items.push_back(it);
-                aw_fn_ids.push_back(d.fn_id);
+        if (!desc_idx.empty()) {
+            std::vector<sig_engine::AobHitList> bhits;
+            bscan.ScanBodyPatterns(pe, bhits);
+            std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+            std::vector<uint32_t> aw_fn_ids;
+            for (size_t k = 0; k < bhits.size() && k < desc_idx.size(); ++k) {
+                const auto& h = bhits[k];
+                const auto& d = v.root_body_aobs[desc_idx[k]];
+                if (h.hit_count == 1u) {
+                    if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+                } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                    sig_engine::AutoWildcardBatchItem it{};
+                    it.pat = v.pat_blob + d.blob_off;
+                    it.existing_mask = v.mask_blob + d.blob_off;
+                    it.len = d.len;
+                    aw_items.push_back(it);
+                    aw_fn_ids.push_back(d.fn_id);
+                }
             }
-        }
-        if (!aw_items.empty()) {
-            sig_engine::BatchResolveAutoWildcardMisses(
-                pe, aw_items.data(), aw_items.size(),
-                sig_engine::AutoWildcardScanMode::PrimaryFnRva);
-            for (size_t k = 0; k < aw_items.size(); ++k) {
-                if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
-                    const uint32_t fid = aw_fn_ids[k];
-                    if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+            if (!aw_items.empty()) {
+                sig_engine::BatchResolveAutoWildcardMisses(
+                    pe, aw_items.data(), aw_items.size(),
+                    sig_engine::AutoWildcardScanMode::PrimaryFnRva);
+                for (size_t k = 0; k < aw_items.size(); ++k) {
+                    if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                        const uint32_t fid = aw_fn_ids[k];
+                        if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                    }
                 }
             }
         }
@@ -726,8 +753,8 @@ void SolveTable(const sig_engine::PeView& pe_in,
         const uint8_t* ip = pe.RvaToPtr(ir, 1);
         if (!ip || ir >= pe.size_of_image) return false;
         uint32_t target_rva = 0;
-        const size_t avail = static_cast<size_t>(pe.size_of_image - ir);
-        if (sig_x64::ExtractRipRelTarget(ip, avail < 15u ? avail : 15u, ir, target_rva) &&
+        const size_t avail = AvailCodeBytes(pe, ir);
+        if (avail > 0u && sig_x64::ExtractRipRelTarget(ip, avail < 15u ? avail : 15u, ir, target_rva) &&
             target_rva < pe.size_of_image) {
             sym_rvas[d.sym_id] = target_rva;
             ++st.tier3_count;
@@ -801,8 +828,8 @@ void SolveTable(const sig_engine::PeView& pe_in,
                         const uint32_t cir = hits[d.ord] + d.delta;
                         const uint8_t* cp = pe.RvaToPtr(cir, 5);
                         uint32_t callee = 0;
-                        const size_t avail = (cir < pe.size_of_image) ? static_cast<size_t>(pe.size_of_image - cir) : 0u;
-                        if (cp && sig_x64::ExtractCallRel32Target(cp, avail < 15u ? avail : 15u, cir, callee) && pe.IsTextRva(callee)) {
+                        const size_t avail = AvailCodeBytes(pe, cir);
+                        if (cp && avail >= 5u && sig_x64::ExtractCallRel32Target(cp, avail < 15u ? avail : 15u, cir, callee) && pe.IsTextRva(callee)) {
                             fn_rvas[d.child_fn] = callee;
                             prog = true;
                         }
@@ -865,7 +892,7 @@ void SolveTable(const sig_engine::PeView& pe_in,
                 const uint32_t ir = hit[0] + d.delta;
                 const uint8_t* ip = pe.RvaToPtr(ir, 1);
                 uint32_t disp = 0;
-                const size_t avail = (ir < pe.size_of_image) ? static_cast<size_t>(pe.size_of_image - ir) : 0u;
+                const size_t avail = AvailCodeBytes(pe, ir);
                 if (ip && avail > 0u && sig_x64::ExtractMemDisp(ip, avail < 15u ? avail : 15u, disp) && disp < 0x10000u) {
                     off_vals[d.off_id] = disp;
                 }
@@ -932,27 +959,84 @@ void SolveTable(const sig_engine::PeView& pe_in,
     if (v.fallback_count > 0 && v.fallback_aobs && v.pat_blob && v.mask_blob) {
         sig_engine::MultiAobScanner lazy_entry;
         sig_engine::MultiAobScanner lazy_body;
+        std::vector<size_t> entry_desc_idx;
+        std::vector<size_t> body_desc_idx;
         for (size_t i = 0; i < v.fallback_count; ++i) {
             const auto& d = v.fallback_aobs[i];
             if (d.fn_id >= fn_rvas.size() || fn_rvas[d.fn_id] != 0) continue;
-            if (d.is_body) lazy_body.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
-            else lazy_entry.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
+            if (d.is_body) {
+                const size_t before = lazy_body.PatternCount();
+                lazy_body.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
+                if (lazy_body.PatternCount() > before) body_desc_idx.push_back(i);
+            } else {
+                const size_t before = lazy_entry.PatternCount();
+                lazy_entry.AddPattern(d.fn_id, v.pat_blob + d.blob_off, v.mask_blob + d.blob_off, d.len);
+                if (lazy_entry.PatternCount() > before) entry_desc_idx.push_back(i);
+            }
         }
         const size_t n_lazy = lazy_entry.PatternCount() + lazy_body.PatternCount();
         if (n_lazy > 0) {
             st.lazy_fallback_used = static_cast<uint32_t>(n_lazy);
-            if (lazy_entry.PatternCount() > 0) {
+            if (!entry_desc_idx.empty()) {
                 std::vector<sig_engine::AobHitList> lhits;
                 lazy_entry.ScanEntryPatterns(pe, lhits);
-                for (const auto& h : lhits) {
-                    if (h.hit_count == 1 && h.id < fn_rvas.size()) fn_rvas[h.id] = h.first_rva;
+                std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+                std::vector<uint32_t> aw_fn_ids;
+                for (size_t k = 0; k < lhits.size() && k < entry_desc_idx.size(); ++k) {
+                    const auto& h = lhits[k];
+                    const auto& d = v.fallback_aobs[entry_desc_idx[k]];
+                    if (h.hit_count == 1u) {
+                        if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+                    } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                        sig_engine::AutoWildcardBatchItem it{};
+                        it.pat = v.pat_blob + d.blob_off;
+                        it.existing_mask = v.mask_blob + d.blob_off;
+                        it.len = d.len;
+                        aw_items.push_back(it);
+                        aw_fn_ids.push_back(d.fn_id);
+                    }
+                }
+                if (!aw_items.empty()) {
+                    sig_engine::BatchResolveAutoWildcardMisses(
+                        pe, aw_items.data(), aw_items.size(),
+                        sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+                    for (size_t k = 0; k < aw_items.size(); ++k) {
+                        if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                            const uint32_t fid = aw_fn_ids[k];
+                            if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                        }
+                    }
                 }
             }
-            if (lazy_body.PatternCount() > 0) {
+            if (!body_desc_idx.empty()) {
                 std::vector<sig_engine::AobHitList> lbhits;
                 lazy_body.ScanBodyPatterns(pe, lbhits);
-                for (const auto& h : lbhits) {
-                    if (h.hit_count == 1 && h.id < fn_rvas.size()) fn_rvas[h.id] = h.first_rva;
+                std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+                std::vector<uint32_t> aw_fn_ids;
+                for (size_t k = 0; k < lbhits.size() && k < body_desc_idx.size(); ++k) {
+                    const auto& h = lbhits[k];
+                    const auto& d = v.fallback_aobs[body_desc_idx[k]];
+                    if (h.hit_count == 1u) {
+                        if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+                    } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                        sig_engine::AutoWildcardBatchItem it{};
+                        it.pat = v.pat_blob + d.blob_off;
+                        it.existing_mask = v.mask_blob + d.blob_off;
+                        it.len = d.len;
+                        aw_items.push_back(it);
+                        aw_fn_ids.push_back(d.fn_id);
+                    }
+                }
+                if (!aw_items.empty()) {
+                    sig_engine::BatchResolveAutoWildcardMisses(
+                        pe, aw_items.data(), aw_items.size(),
+                        sig_engine::AutoWildcardScanMode::PrimaryFnRva);
+                    for (size_t k = 0; k < aw_items.size(); ++k) {
+                        if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                            const uint32_t fid = aw_fn_ids[k];
+                            if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                        }
+                    }
                 }
             }
             run_graph_rounds(3);

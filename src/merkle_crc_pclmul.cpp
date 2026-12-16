@@ -16,7 +16,7 @@ constexpr uint32_t kCrc32cPoly = 0x82F63B78u;
 struct Crc32cTables {
     uint32_t t[8][256]{};
 
-    Crc32cTables() noexcept {
+    constexpr Crc32cTables() noexcept {
         for (uint32_t i = 0u; i < 256u; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) {
@@ -34,19 +34,17 @@ struct Crc32cTables {
     }
 };
 
+constexpr Crc32cTables kSoftTables{};
+
 const Crc32cTables& GetSoftTables() noexcept {
-    static const Crc32cTables s_tbl{};
-    return s_tbl;
+    return kSoftTables;
 }
 
-// Compute GF(2) CRC32C shift operator x^(nbits) mod P(x) in bit-reflected representation.
-// Used to combine 3 parallel CRC32C lanes with PCLMULQDQ bit-identically to serial CRC32C.
-uint32_t Crc32cShiftZeroBits(uint32_t crc, size_t nbits) noexcept {
-    const auto& tbl = GetSoftTables().t;
+constexpr uint32_t Crc32cShiftZeroBits(uint32_t crc, size_t nbits) noexcept {
     const size_t nbytes = nbits >> 3u;
     const size_t rem    = nbits & 7u;
     for (size_t i = 0u; i < nbytes; ++i) {
-        crc = tbl[0][crc & 0xFFu] ^ (crc >> 8u);
+        crc = kSoftTables.t[0][crc & 0xFFu] ^ (crc >> 8u);
     }
     for (size_t i = 0u; i < rem; ++i) {
         crc = (crc & 1u) ? ((crc >> 1u) ^ kCrc32cPoly) : (crc >> 1u);
@@ -54,25 +52,20 @@ uint32_t Crc32cShiftZeroBits(uint32_t crc, size_t nbits) noexcept {
     return crc;
 }
 
-// Multiply a 32-bit CRC state by the precomputed GF(2) constant for advancing `L` zero bytes:
-//   CRC(A || B || C) == CRC(A * x^(16K)) ^ CRC(B * x^(8K)) ^ CRC(C).
-// In bit-reflected CRC32C, `clmul(c, k)` occupies bits 0..62 (representing x * C(x) * K(x) in a
-// 64-bit word), so `_mm_crc32_u64(0, clmul(c, k))` computes C(x) * K(x) * x^33 mod P(x).
-// Setting K(x) = x^(8*L - 33) mod P(x) yields exact C(x) * x^(8*L) mod P(x) for any L >= 5.
 struct FoldConstants {
-    static constexpr size_t kLaneBytes = 256u; // 3 * 256 = 768 B per 3-way parallel block
-    uint64_t k_1lane = 0ULL; // shift by 1 * 256 bytes
-    uint64_t k_2lane = 0ULL; // shift by 2 * 256 bytes
+    static constexpr size_t kLaneBytes = 256u;
+    uint64_t k_1lane = 0ULL;
+    uint64_t k_2lane = 0ULL;
 
-    FoldConstants() noexcept {
-        k_1lane = static_cast<uint64_t>(Crc32cShiftZeroBits(0x80000000u, 8u * kLaneBytes - 33u));
-        k_2lane = static_cast<uint64_t>(Crc32cShiftZeroBits(0x80000000u, 16u * kLaneBytes - 33u));
-    }
+    constexpr FoldConstants() noexcept
+        : k_1lane(static_cast<uint64_t>(Crc32cShiftZeroBits(0x80000000u, 8u * kLaneBytes - 33u))),
+          k_2lane(static_cast<uint64_t>(Crc32cShiftZeroBits(0x80000000u, 16u * kLaneBytes - 33u))) {}
 };
 
+constexpr FoldConstants kFoldConstants{};
+
 const FoldConstants& GetFoldConstants() noexcept {
-    static const FoldConstants s_k{};
-    return s_k;
+    return kFoldConstants;
 }
 
 std::atomic<int> g_hw_caps{-1}; // -1=unprobed, 0=none, 1=sse42, 2=sse42+pclmul

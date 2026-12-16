@@ -185,10 +185,24 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     uintptr_t anchor = hint_anchor_va ? hint_anchor_va : g_jit_code_anchor.load(std::memory_order_acquire);
     bool mapped = false;
     if (anchor != 0u) {
-        mapped = eng::mem::AllocNearWxDualMap(anchor, sz, reg, true) && reg.rx_base != nullptr;
+        if (eng::mem::AllocNearWxDualMap(anchor, sz, reg, true)) {
+            if (reg.rx_base != nullptr && reg.wx_dual) {
+                mapped = true;
+            } else {
+                eng::mem::FreeWxDualMap(reg);
+                reg = {};
+            }
+        }
     }
     if (!mapped) {
-        mapped = eng::mem::AllocWxDualMap(sz, true, reg) && reg.rx_base != nullptr;
+        if (eng::mem::AllocWxDualMap(sz, true, reg, true)) {
+            if (reg.rx_base != nullptr && reg.wx_dual) {
+                mapped = true;
+            } else {
+                eng::mem::FreeWxDualMap(reg);
+                reg = {};
+            }
+        }
     }
     if (!mapped) {
         delete slab;

@@ -276,11 +276,8 @@ private:
     bool                          imc_initialized_ = false;
     P2Quantile95                  p2_render_p95_{};
 
-    // Tail-appended cached foreground & zero-hook interactivity state (all <= 8B aligned).
-    std::atomic<uint64_t>         fg_cache_last_ms_bits_{0};
+    std::atomic<uint64_t>         fg_cache_packed_{0};
     std::atomic<uint64_t>         last_zero_hook_input_ms_bits_{0};
-    std::atomic<bool>             fg_cache_val_{true};
-    std::atomic<bool>             fg_cache_valid_{false};
 };
 
 using FrameGovernorCore = GovernorCore;
