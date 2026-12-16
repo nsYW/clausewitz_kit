@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include <immintrin.h>
 #include "frame_governor_core.h"
 #include <algorithm>
@@ -13,102 +14,68 @@ constexpr int64_t  kImcKiQ16     = 13107LL; // 0.20 * 65536 (exact pole at z = 0
 constexpr int64_t  kImcKpQ16     = 91750LL; // 1.40 * 65536 (cancels alpha_f = 7/8 filter pole)
 } // namespace
 
-void GovernorCore::P2Quantile95::Observe(float x) noexcept {
-    if (!(x >= 0.0f)) return;
-    if (n[4] < 5u) {
-        const uint32_t cnt = n[4];
-        q[cnt] = x;
-        n[4]   = cnt + 1u;
-        if (n[4] == 5u) {
-            std::sort(q, q + 5);
-            for (uint32_t i = 0u; i < 5u; ++i) {
-                n[i] = i + 1u;
+uint32_t HdrQuantile95Decaying::MapBin(uint32_t x) noexcept {
+    if (x < 32u) return x;
+    if (x >= 262144u) return kOverflowBin;
+    unsigned long e = 0ul;
+    _BitScanReverse(&e, static_cast<unsigned long>(x));
+    const uint32_t exp = static_cast<uint32_t>(e);
+    return ((exp - 3u) << 4) | ((x >> (exp - 4u)) & 15u);
+}
+
+void HdrQuantile95Decaying::ObserveUs(uint32_t val_us) noexcept {
+    const uint32_t x = (val_us > kMaxUs) ? kMaxUs : val_us;
+    const uint32_t b = MapBin(x);
+    bins[b] = static_cast<uint16_t>(bins[b] + kUnitWeight);
+    total_weight += kUnitWeight;
+    ++sample_count;
+    if (b > max_bin) {
+        max_bin = static_cast<uint16_t>(b);
+    }
+    if (total_weight >= kDecayThreshold) {
+        uint32_t new_total = 0u;
+        uint16_t new_max   = 0u;
+        const uint32_t hi  = max_bin;
+        for (uint32_t i = 0u; i <= hi; ++i) {
+            const uint16_t v = static_cast<uint16_t>(bins[i] >> 1);
+            bins[i] = v;
+            if (v != 0u) {
+                new_total += v;
+                new_max = static_cast<uint16_t>(i);
             }
         }
-        return;
-    }
-
-    uint32_t k = 0u;
-    if (x < q[0]) {
-        q[0] = x;
-        k = 0u;
-    } else if (x < q[1]) {
-        k = 0u;
-    } else if (x < q[2]) {
-        k = 1u;
-    } else if (x < q[3]) {
-        k = 2u;
-    } else if (x <= q[4]) {
-        k = 3u;
-    } else {
-        q[4] = x;
-        k = 3u;
-    }
-
-    for (uint32_t i = k + 1u; i < 5u; ++i) {
-        ++n[i];
-    }
-
-    if (n[4] >= 512u) {
-        n[0] = 1u;
-        for (uint32_t i = 1u; i < 5u; ++i) {
-            uint32_t scaled = (n[i] + 1u) >> 1;
-            if (scaled <= n[i - 1u]) scaled = n[i - 1u] + 1u;
-            n[i] = scaled;
-        }
-        q[0] += 0.125f * (q[1] - q[0]);
-        q[4] -= 0.125f * (q[4] - q[3]);
-    }
-
-    const double span = static_cast<double>(n[4] - 1u);
-    const double np[5] = {
-        1.0,
-        1.0 + 0.475 * span,
-        1.0 + 0.950 * span,
-        1.0 + 0.975 * span,
-        static_cast<double>(n[4])
-    };
-
-    for (uint32_t i = 1u; i <= 3u; ++i) {
-        const double d = np[i] - static_cast<double>(n[i]);
-        const bool step_up   = (d >= 1.0) && (n[i + 1u] - n[i] > 1u);
-        const bool step_down = (d <= -1.0) && (n[i] - n[i - 1u] > 1u);
-        if (!step_up && !step_down) continue;
-
-        const double s = step_up ? 1.0 : -1.0;
-        const double ni   = static_cast<double>(n[i]);
-        const double nim1 = static_cast<double>(n[i - 1u]);
-        const double nip1 = static_cast<double>(n[i + 1u]);
-        const double qi   = static_cast<double>(q[i]);
-        const double qim1 = static_cast<double>(q[i - 1u]);
-        const double qip1 = static_cast<double>(q[i + 1u]);
-
-        const double num1 = (ni - nim1 + s) * (qip1 - qi) / (nip1 - ni);
-        const double num2 = (nip1 - ni - s) * (qi - qim1) / (ni - nim1);
-        const double q_par = qi + (s / (nip1 - nim1)) * (num1 + num2);
-
-        if (q_par > qim1 && q_par < qip1) {
-            q[i] = static_cast<float>(q_par);
-        } else {
-            const double q_lin = step_up
-                ? (qi + (qip1 - qi) / (nip1 - ni))
-                : (qi - (qi - qim1) / (ni - nim1));
-            q[i] = static_cast<float>(q_lin);
-        }
-        n[i] = step_up ? (n[i] + 1u) : (n[i] - 1u);
+        total_weight = new_total;
+        max_bin      = new_max;
     }
 }
 
-uint64_t GovernorCore::P2Quantile95::EstimateUs() const noexcept {
-    if (n[4] == 0u) return 0ULL;
-    if (n[4] < 5u) {
-        float mx = q[0];
-        for (uint32_t i = 1u; i < n[4]; ++i) {
-            if (q[i] > mx) mx = q[i];
-        }
-        return (mx > 0.0f) ? static_cast<uint64_t>(mx + 0.5f) : 0ULL;
+void HdrQuantile95Decaying::Observe(double val_us) noexcept {
+    if (!(val_us == val_us)) return;
+    uint32_t x = 0u;
+    if (val_us >= static_cast<double>(kMaxUs)) {
+        x = kMaxUs;
+    } else if (val_us > 0.0) {
+        x = static_cast<uint32_t>(val_us + 0.5);
+        if (x > kMaxUs) x = kMaxUs;
     }
-    return (q[2] > 0.0f) ? static_cast<uint64_t>(q[2] + 0.5f) : 0ULL;
+    ObserveUs(x);
+}
+
+uint64_t HdrQuantile95Decaying::EstimateUs() const noexcept {
+    if (total_weight == 0u) return 0ULL;
+    uint32_t tail = 0u;
+    for (uint32_t b = max_bin; ; --b) {
+        tail += bins[b];
+        if (tail * 20u > total_weight) {
+            return BinMidpointUs(b);
+        }
+        if (b == 0u) break;
+    }
+    return BinMidpointUs(0u);
+}
+
+double HdrQuantile95Decaying::EstimateP95Us() const noexcept {
+    return static_cast<double>(EstimateUs());
 }
 
 uint64_t GovernorCore::DoubleToBits(double d) noexcept {
@@ -171,7 +138,7 @@ void GovernorCore::Init(const GovernorPolicy& policy) {
     imc_ef_us_q16_   = 0;
     imc_int_us_q16_  = 0;
     imc_initialized_ = false;
-    p2_render_p95_.Reset();
+    hdr_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
     fg_cache_packed_.store(0ULL, std::memory_order_relaxed);
     last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
@@ -498,8 +465,8 @@ void GovernorCore::RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noex
         _mm_pause();
     }
 
-    p2_render_p95_.Observe(static_cast<float>(sample));
-    const uint64_t p95_est = p2_render_p95_.EstimateUs();
+    hdr_render_p95_.ObserveUs(static_cast<uint32_t>(sample));
+    const uint64_t p95_est = hdr_render_p95_.EstimateUs();
     p95_render_us_.store(p95_est, std::memory_order_relaxed);
 
     // Feedback-linearized IMC-PI (alpha_f=7/8, K_i=0.20, K_p=1.40, K_aw=0.5).
@@ -696,7 +663,7 @@ void GovernorCore::reset_pacing_telemetry() noexcept {
     imc_ef_us_q16_   = 0;
     imc_int_us_q16_  = 0;
     imc_initialized_ = false;
-    p2_render_p95_.Reset();
+    hdr_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
     fg_cache_packed_.store(0ULL, std::memory_order_relaxed);
     last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);

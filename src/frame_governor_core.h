@@ -132,6 +132,47 @@ private:
     uint64_t          tick_count_    = 0u;
 };
 
+struct HdrQuantile95Decaying {
+    static constexpr uint32_t kMaxUs          = 250000u;
+    static constexpr uint32_t kOverflowBin    = 240u;
+    static constexpr uint32_t kBinCount       = 241u;
+    static constexpr uint32_t kBinStorage     = 242u;
+    static constexpr uint16_t kUnitWeight     = 16u;
+    static constexpr uint32_t kDecayThreshold = 4096u;
+
+    uint16_t bins[kBinStorage]{};
+    uint32_t total_weight = 0u;
+    uint32_t sample_count = 0u;
+    uint16_t max_bin      = 0u;
+    uint16_t pad          = 0u;
+
+    void Reset() noexcept {
+        for (uint32_t i = 0u; i < kBinStorage; ++i) {
+            bins[i] = 0u;
+        }
+        total_weight = 0u;
+        sample_count = 0u;
+        max_bin      = 0u;
+        pad          = 0u;
+    }
+
+    [[nodiscard]] static uint32_t MapBin(uint32_t x) noexcept;
+    [[nodiscard]] static constexpr uint32_t BinMidpointUs(uint32_t b) noexcept {
+        if (b < 32u) return b;
+        const uint32_t clamped = (b > kOverflowBin) ? kOverflowBin : b;
+        const uint32_t g = (clamped >> 4) - 1u;
+        const uint32_t s = clamped & 15u;
+        return ((16u + s) << g) + (1u << (g - 1u));
+    }
+
+    void ObserveUs(uint32_t val_us) noexcept;
+    void Observe(double val_us) noexcept;
+    [[nodiscard]] uint64_t EstimateUs() const noexcept;
+    [[nodiscard]] double   EstimateP95Us() const noexcept;
+};
+static_assert(sizeof(HdrQuantile95Decaying) == 496u, "HdrQuantile95Decaying must be 496 bytes");
+static_assert(alignof(HdrQuantile95Decaying) <= 8u, "HdrQuantile95Decaying must not require >8B alignment");
+
 class GovernorCore {
 public:
     void Init(const GovernorPolicy& policy);
@@ -195,7 +236,7 @@ public:
     [[nodiscard]] PacingTelemetry pacing_telemetry() const noexcept;
     void reset_pacing_telemetry() noexcept;
 
-    // Optional closed-loop IMC-PI + P^2 p95 telemetry feeders (defaults to caller policy when unused).
+    // Optional closed-loop IMC-PI + HDR p95 telemetry feeders (defaults to caller policy when unused).
     void RecordFrameRenderUs(uint64_t render_us) noexcept;
     void RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noexcept;
     void RecordSimTickUs(uint64_t sim_us) noexcept;
@@ -222,23 +263,6 @@ public:
 private:
     static constexpr uint64_t kNoCameraInputUs = ~0ULL;
 
-    // Lightweight 40-byte Jain-Chlamtac 5-marker P^2 streaming p95 quantile estimator (align <= 4).
-    struct P2Quantile95 {
-        float    q[5]{};
-        uint32_t n[5]{};
-
-        void Reset() noexcept {
-            for (uint32_t i = 0u; i < 5u; ++i) {
-                q[i] = 0.0f;
-                n[i] = 0u;
-            }
-        }
-        void Observe(float x) noexcept;
-        [[nodiscard]] uint64_t EstimateUs() const noexcept;
-    };
-    static_assert(sizeof(P2Quantile95) == 40u, "P2Quantile95 must remain compact 40 bytes");
-    static_assert(alignof(P2Quantile95) <= 8u, "P2Quantile95 must not require >8B alignment");
-
     static uint64_t DoubleToBits(double d) noexcept;
     static double   BitsToDouble(uint64_t u) noexcept;
 
@@ -261,7 +285,7 @@ private:
     std::atomic<int32_t>          pi_integral_ms_{0};
     mutable std::atomic<uint32_t> last_applied_interval_ms_{0};
 
-    // Tail-appended IMC-PI + P^2 p95 state (all <= 8B aligned).
+    // Tail-appended IMC-PI + HDR p95 state (all <= 8B aligned).
     int64_t                       qpc_freq_ = 0;
     std::atomic<uint64_t>         last_render_us_{~0ULL};
     std::atomic<uint64_t>         imc_output_us_{0};
@@ -274,7 +298,7 @@ private:
     int64_t                       imc_ef_us_q16_  = 0;
     int64_t                       imc_int_us_q16_ = 0;
     bool                          imc_initialized_ = false;
-    P2Quantile95                  p2_render_p95_{};
+    HdrQuantile95Decaying         hdr_render_p95_{};
 
     std::atomic<uint64_t>         fg_cache_packed_{0};
     std::atomic<uint64_t>         last_zero_hook_input_ms_bits_{0};
