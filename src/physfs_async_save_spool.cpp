@@ -7,6 +7,7 @@
 #include "physfs_async_save_spool.h"
 #include "physfs_vfs_cache.h"
 #include "hook_util.h"
+#include "os_tune.h"
 #include "x64_len_dec.h"
 
 #include <cstring>
@@ -78,15 +79,6 @@ bool Utf8ToWide(const char* src, std::wstring& out) {
 }
 
 std::atomic<uint64_t> g_sync_fallback_seq{0u};
-
-bool IsDllShutdownInProgress() noexcept {
-    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)(void);
-    const HMODULE h_ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!h_ntdll) return false;
-    const auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
-        GetProcAddress(h_ntdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
 
 void EnsureParentDirExistsW(const std::wstring& file_path) {
     const size_t last_slash = file_path.rfind(L'\\');
@@ -432,7 +424,7 @@ PhysfsAsyncSaveSpool::PhysfsAsyncSaveSpool(size_t max_queue_depth) noexcept
 }
 
 PhysfsAsyncSaveSpool::~PhysfsAsyncSaveSpool() {
-    Shutdown(IsDllShutdownInProgress());
+    Shutdown(eng::os::IsDllShutdownInProgress());
 }
 
 void PhysfsAsyncSaveSpool::ConfigureLimits(size_t max_spool_bytes,

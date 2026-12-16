@@ -601,7 +601,7 @@ uint32_t GovernorCore::ComputeAdaptiveIntervalMs(
         }
     }
 
-    // Schmitt deadband hysteresis to eliminate steady-state frame-to-frame interval jitter (P0-6).
+    // Schmitt deadband hysteresis to eliminate steady-state frame-to-frame interval jitter.
     const uint32_t prev = last_applied_interval_ms_.load(std::memory_order_relaxed);
     if (prev != 0u && prev >= min_ms && prev <= max_ms && raw_ms != eff_interactive) {
         const uint32_t deadband = (prev >= 32u) ? (prev >> 4) : 2u;

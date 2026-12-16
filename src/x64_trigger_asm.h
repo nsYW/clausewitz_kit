@@ -83,8 +83,8 @@ public:
             rf.BeginAddress = static_cast<DWORD>(aligned);
             rf.EndAddress   = static_cast<DWORD>(aligned + len);
             rf.UnwindData   = is_leaf ? cur_slab_->unwind_leaf_rva : cur_slab_->unwind_l2_rva;
-            if (rtl_grow_gft_) {
-                rtl_grow_gft_(cur_slab_->grow_tbl, cur_slab_->rf_cnt);
+            if (const auto& gft = eng::mem::GetGrowableFunctionTableApi(); gft.grow_table) {
+                gft.grow_table(cur_slab_->grow_tbl, cur_slab_->rf_cnt);
             }
         }
 
@@ -99,10 +99,11 @@ public:
         cur_slab_ = nullptr;
         ReleaseSRWLockExclusive(&lock_);
 
+        const auto& gft = eng::mem::GetGrowableFunctionTableApi();
         for (Slab* slab : slabs) {
             if (!slab) continue;
-            if (slab->grow_tbl && rtl_del_gft_) {
-                rtl_del_gft_(slab->grow_tbl);
+            if (slab->grow_tbl && gft.delete_table) {
+                gft.delete_table(slab->grow_tbl);
                 slab->grow_tbl = nullptr;
             }
             delete[] slab->rf_arr;
@@ -126,10 +127,6 @@ public:
     }
 
 private:
-    using FnRtlAddGrowableFunctionTable    = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
-    using FnRtlGrowFunctionTable           = VOID(NTAPI*)(PVOID, DWORD);
-    using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID);
-
     struct Slab {
         eng::mem::WxDualMap mem{};
         uint8_t*            rw_base         = nullptr;
@@ -163,17 +160,6 @@ private:
         return static_cast<uint16_t>(prolog_off) |
                static_cast<uint16_t>((op & 0x0Fu) << 8) |
                static_cast<uint16_t>((info & 0x0Fu) << 12);
-    }
-
-    void EnsureUnwindApisLocked() noexcept {
-        if (rtl_probed_) return;
-        rtl_probed_ = true;
-        HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
-        if (hNt) {
-            rtl_add_gft_  = reinterpret_cast<FnRtlAddGrowableFunctionTable>(GetProcAddress(hNt, "RtlAddGrowableFunctionTable"));
-            rtl_grow_gft_ = reinterpret_cast<FnRtlGrowFunctionTable>(GetProcAddress(hNt, "RtlGrowFunctionTable"));
-            rtl_del_gft_  = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(GetProcAddress(hNt, "RtlDeleteGrowableFunctionTable"));
-        }
     }
 
     Slab* CreateNewSlabLocked(size_t min_bytes) {
@@ -220,13 +206,13 @@ private:
 
         eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
 
-        EnsureUnwindApisLocked();
-        if (rtl_add_gft_) {
+        const auto& gft = eng::mem::GetGrowableFunctionTableApi();
+        if (gft.add_table) {
             slab->rf_arr = new RUNTIME_FUNCTION[kMaxFuncsPerSlab]{};
             slab->rf_max = kMaxFuncsPerSlab;
             slab->rf_cnt = 0u;
             const uintptr_t rx_u = reinterpret_cast<uintptr_t>(slab->rx_base);
-            if (rtl_add_gft_(&slab->grow_tbl, slab->rf_arr, 0u, slab->rf_max, rx_u, rx_u + slab->cap) != 0u) {
+            if (gft.add_table(&slab->grow_tbl, slab->rf_arr, 0u, slab->rf_max, rx_u, rx_u + slab->cap) != 0u) {
                 delete[] slab->rf_arr;
                 slab->rf_arr   = nullptr;
                 slab->grow_tbl = nullptr;
@@ -237,13 +223,9 @@ private:
         return slab;
     }
 
-    SRWLOCK                          lock_         = SRWLOCK_INIT;
-    Slab*                            cur_slab_     = nullptr;
-    std::vector<Slab*>               all_slabs_;
-    FnRtlAddGrowableFunctionTable    rtl_add_gft_  = nullptr;
-    FnRtlGrowFunctionTable           rtl_grow_gft_ = nullptr;
-    FnRtlDeleteGrowableFunctionTable rtl_del_gft_  = nullptr;
-    bool                             rtl_probed_   = false;
+    SRWLOCK            lock_     = SRWLOCK_INIT;
+    Slab*              cur_slab_ = nullptr;
+    std::vector<Slab*> all_slabs_;
 };
 
 // Compact x86-64 emitter with rel32 labels, cold block out-of-line stubs, and JCC erratum mitigation.

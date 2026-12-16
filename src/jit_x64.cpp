@@ -86,26 +86,6 @@ struct JitSlab {
     uint32_t          unwind_formula_rva = 0;
 };
 
-using FnRtlAddGrowableFunctionTable    = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
-using FnRtlGrowFunctionTable           = VOID(NTAPI*)(PVOID, DWORD);
-using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID);
-
-FnRtlAddGrowableFunctionTable    g_fn_rtl_add_gft  = nullptr;
-FnRtlGrowFunctionTable           g_fn_rtl_grow_gft = nullptr;
-FnRtlDeleteGrowableFunctionTable g_fn_rtl_del_gft  = nullptr;
-bool                             g_rtl_gft_probed  = false;
-
-void EnsureRtlGrowableTableProbedLocked() noexcept {
-    if (g_rtl_gft_probed) return;
-    g_rtl_gft_probed = true;
-    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
-    if (hNt) {
-        g_fn_rtl_add_gft  = reinterpret_cast<FnRtlAddGrowableFunctionTable>(GetProcAddress(hNt, "RtlAddGrowableFunctionTable"));
-        g_fn_rtl_grow_gft = reinterpret_cast<FnRtlGrowFunctionTable>(GetProcAddress(hNt, "RtlGrowFunctionTable"));
-        g_fn_rtl_del_gft  = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(GetProcAddress(hNt, "RtlDeleteGrowableFunctionTable"));
-    }
-}
-
 SRWLOCK g_code_lock = SRWLOCK_INIT;
 JitSlab* g_cur_slab = nullptr;
 std::vector<JitSlab*> g_all_slabs;
@@ -282,13 +262,13 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
 
     eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
 
-    EnsureRtlGrowableTableProbedLocked();
-    if (g_fn_rtl_add_gft) {
+    const auto& gft = eng::mem::GetGrowableFunctionTableApi();
+    if (gft.add_table) {
         slab->rf_arr = new RUNTIME_FUNCTION[kMaxFuncsPerSlab]{};
         slab->rf_max = kMaxFuncsPerSlab;
         slab->rf_cnt = 0;
         uintptr_t rx_u = reinterpret_cast<uintptr_t>(slab->rx_base);
-        if (g_fn_rtl_add_gft(&slab->grow_tbl, slab->rf_arr, 0, slab->rf_max, rx_u, rx_u + slab->hot_cap) != 0) {
+        if (gft.add_table(&slab->grow_tbl, slab->rf_arr, 0, slab->rf_max, rx_u, rx_u + slab->hot_cap) != 0) {
             delete[] slab->rf_arr;
             slab->rf_arr = nullptr;
             slab->grow_tbl = nullptr;
@@ -297,7 +277,7 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
         slab->cold_rf_max = kMaxFuncsPerSlab;
         slab->cold_rf_cnt = 0;
         uintptr_t cold_rx_u = rx_u + slab->cold_base;
-        if (g_fn_rtl_add_gft(&slab->cold_grow_tbl, slab->cold_rf_arr, 0, slab->cold_rf_max, cold_rx_u, rx_u + slab->cap) != 0) {
+        if (gft.add_table(&slab->cold_grow_tbl, slab->cold_rf_arr, 0, slab->cold_rf_max, cold_rx_u, rx_u + slab->cap) != 0) {
             delete[] slab->cold_rf_arr;
             slab->cold_rf_arr = nullptr;
             slab->cold_grow_tbl = nullptr;
@@ -385,7 +365,8 @@ void* CommitJitCode(const uint8_t* code_bytes,
         else if (uw_kind == UnwindKind::Leaf) rf.UnwindData = g_cur_slab->unwind_leaf_rva;
         else if (uw_kind == UnwindKind::Formula) rf.UnwindData = g_cur_slab->unwind_formula_rva;
         else rf.UnwindData = g_cur_slab->unwind_block_rva;
-        if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
+        const auto& gft = eng::mem::GetGrowableFunctionTableApi();
+        if (gft.grow_table) gft.grow_table(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
     }
 
     ReleaseSRWLockExclusive(&g_code_lock);
@@ -480,19 +461,20 @@ void* CommitJitCodeDualZone(const uint8_t* hot_bytes,
                           : (uw_kind == UnwindKind::Formula) ? g_cur_slab->unwind_formula_rva
                           : g_cur_slab->unwind_block_rva;
 
+    const auto& gft = eng::mem::GetGrowableFunctionTableApi();
     if (g_cur_slab->grow_tbl && g_cur_slab->rf_arr && g_cur_slab->rf_cnt < g_cur_slab->rf_max) {
         RUNTIME_FUNCTION& rf = g_cur_slab->rf_arr[g_cur_slab->rf_cnt++];
         rf.BeginAddress = static_cast<DWORD>(hot_al);
         rf.EndAddress   = static_cast<DWORD>(hot_al + hot_len);
         rf.UnwindData   = uw_rva;
-        if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
+        if (gft.grow_table) gft.grow_table(g_cur_slab->grow_tbl, g_cur_slab->rf_cnt);
     }
     if (g_cur_slab->cold_grow_tbl && g_cur_slab->cold_rf_arr && g_cur_slab->cold_rf_cnt < g_cur_slab->cold_rf_max) {
         RUNTIME_FUNCTION& rf = g_cur_slab->cold_rf_arr[g_cur_slab->cold_rf_cnt++];
         rf.BeginAddress = static_cast<DWORD>(cold_al - g_cur_slab->cold_base);
         rf.EndAddress   = static_cast<DWORD>((cold_al - g_cur_slab->cold_base) + cold_len);
         rf.UnwindData   = uw_rva;
-        if (g_fn_rtl_grow_gft) g_fn_rtl_grow_gft(g_cur_slab->cold_grow_tbl, g_cur_slab->cold_rf_cnt);
+        if (gft.grow_table) gft.grow_table(g_cur_slab->cold_grow_tbl, g_cur_slab->cold_rf_cnt);
     }
 
     ReleaseSRWLockExclusive(&g_code_lock);
@@ -4463,16 +4445,17 @@ void ShutdownJit(bool process_terminating) noexcept {
     g_wx_dual_active.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_code_lock);
 
+    const auto& gft = eng::mem::GetGrowableFunctionTableApi();
     for (JitSlab* slab : slabs) {
         if (!slab) continue;
-        if (slab->grow_tbl && g_fn_rtl_del_gft) {
-            g_fn_rtl_del_gft(slab->grow_tbl);
+        if (slab->grow_tbl && gft.delete_table) {
+            gft.delete_table(slab->grow_tbl);
             slab->grow_tbl = nullptr;
         }
         delete[] slab->rf_arr;
         slab->rf_arr = nullptr;
-        if (slab->cold_grow_tbl && g_fn_rtl_del_gft) {
-            g_fn_rtl_del_gft(slab->cold_grow_tbl);
+        if (slab->cold_grow_tbl && gft.delete_table) {
+            gft.delete_table(slab->cold_grow_tbl);
             slab->cold_grow_tbl = nullptr;
         }
         delete[] slab->cold_rf_arr;

@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "deferred_checksum.h"
+#include "os_tune.h"
 #include "par_pool.h"
 
 #include <algorithm>
@@ -55,17 +56,6 @@ private:
     SRWLOCK* lock_;
     bool     locked_;
 };
-
-bool IsDllShutdownInProgress() noexcept {
-    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)(void);
-    const HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) {
-        return false;
-    }
-    const auto fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        GetProcAddress(hNtdll, "RtlDllShutdownInProgress"));
-    return fn != nullptr && fn() != 0;
-}
 
 std::wstring Utf8ToWide(std::string_view s) {
     if (s.empty() || s.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
@@ -234,7 +224,7 @@ DeferredChecksumPipeline::DeferredChecksumPipeline() noexcept {
 }
 
 DeferredChecksumPipeline::~DeferredChecksumPipeline() noexcept {
-    if (IsDllShutdownInProgress()) {
+    if (eng::os::IsDllShutdownInProgress()) {
         // Avoid WaitForMultipleObjects under OS Loader Lock during process exit.
         cancel_requested_.store(true, std::memory_order_release);
         for (void* h : worker_handles_) {
