@@ -591,8 +591,32 @@ void SolveTable(const sig_engine::PeView& pe_in,
         }
         std::vector<sig_engine::AobHitList> hits;
         scanner.ScanEntryPatterns(pe, hits);
-        for (const auto& h : hits) {
-            if (h.hit_count == 1 && h.id < fn_rvas.size() && fn_rvas[h.id] == 0) fn_rvas[h.id] = h.first_rva;
+        std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+        std::vector<uint32_t> aw_fn_ids;
+        for (size_t i = 0; i < hits.size() && i < v.root_entry_count; ++i) {
+            const auto& h = hits[i];
+            if (h.hit_count == 1u) {
+                if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+            } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                const auto& d = v.root_entry_aobs[i];
+                sig_engine::AutoWildcardBatchItem it{};
+                it.pat = v.pat_blob + d.blob_off;
+                it.existing_mask = v.mask_blob + d.blob_off;
+                it.len = d.len;
+                aw_items.push_back(it);
+                aw_fn_ids.push_back(d.fn_id);
+            }
+        }
+        if (!aw_items.empty()) {
+            sig_engine::BatchResolveAutoWildcardMisses(
+                pe, aw_items.data(), aw_items.size(),
+                sig_engine::AutoWildcardScanMode::EntryFirstThenText);
+            for (size_t k = 0; k < aw_items.size(); ++k) {
+                if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                    const uint32_t fid = aw_fn_ids[k];
+                    if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                }
+            }
         }
     }
 
@@ -605,8 +629,32 @@ void SolveTable(const sig_engine::PeView& pe_in,
         }
         std::vector<sig_engine::AobHitList> bhits;
         bscan.ScanBodyPatterns(pe, bhits);
-        for (const auto& h : bhits) {
-            if (h.hit_count == 1 && h.id < fn_rvas.size() && fn_rvas[h.id] == 0) fn_rvas[h.id] = h.first_rva;
+        std::vector<sig_engine::AutoWildcardBatchItem> aw_items;
+        std::vector<uint32_t> aw_fn_ids;
+        for (size_t i = 0; i < bhits.size() && i < v.root_body_count; ++i) {
+            const auto& h = bhits[i];
+            if (h.hit_count == 1u) {
+                if (h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) fn_rvas[h.id] = h.first_rva;
+            } else if (h.hit_count == 0u && h.id < fn_rvas.size() && fn_rvas[h.id] == 0u) {
+                const auto& d = v.root_body_aobs[i];
+                sig_engine::AutoWildcardBatchItem it{};
+                it.pat = v.pat_blob + d.blob_off;
+                it.existing_mask = v.mask_blob + d.blob_off;
+                it.len = d.len;
+                aw_items.push_back(it);
+                aw_fn_ids.push_back(d.fn_id);
+            }
+        }
+        if (!aw_items.empty()) {
+            sig_engine::BatchResolveAutoWildcardMisses(
+                pe, aw_items.data(), aw_items.size(),
+                sig_engine::AutoWildcardScanMode::PrimaryFnRva);
+            for (size_t k = 0; k < aw_items.size(); ++k) {
+                if (aw_items[k].hit_count == 1u && aw_items[k].hit_rva != 0u) {
+                    const uint32_t fid = aw_fn_ids[k];
+                    if (fid < fn_rvas.size() && fn_rvas[fid] == 0u) fn_rvas[fid] = aw_items[k].hit_rva;
+                }
+            }
         }
     }
 
