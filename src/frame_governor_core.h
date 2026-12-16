@@ -236,7 +236,6 @@ public:
     [[nodiscard]] PacingTelemetry pacing_telemetry() const noexcept;
     void reset_pacing_telemetry() noexcept;
 
-    // Optional closed-loop IMC-PI + HDR p95 telemetry feeders (defaults to caller policy when unused).
     void RecordFrameRenderUs(uint64_t render_us) noexcept;
     void RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noexcept;
     void RecordSimTickUs(uint64_t sim_us) noexcept;
@@ -249,7 +248,6 @@ public:
     [[nodiscard]] uint64_t SmoothedSimUs() const noexcept;
     [[nodiscard]] uint64_t RenderP95Us() const noexcept;
     [[nodiscard]] uint64_t ImcTargetIntervalUs() const noexcept;
-    // Flash-Hogan C^2 minimum-jerk quintic weight w(s) = 10*s^3 - 15*s^4 + 6*s^5 in Q16 [0..65536].
     [[nodiscard]] static uint32_t EvalMinJerkQ16(uint64_t dt_us, uint64_t ramp_dur_us) noexcept;
     [[nodiscard]] uint32_t ComputeAdaptiveIntervalMs(
         uint64_t now_us,
@@ -285,7 +283,6 @@ private:
     std::atomic<int32_t>          pi_integral_ms_{0};
     mutable std::atomic<uint32_t> last_applied_interval_ms_{0};
 
-    // Tail-appended IMC-PI + HDR p95 state (all <= 8B aligned).
     int64_t                       qpc_freq_ = 0;
     std::atomic<uint64_t>         last_render_us_{~0ULL};
     std::atomic<uint64_t>         imc_output_us_{0};
