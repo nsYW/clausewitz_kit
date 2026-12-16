@@ -31,6 +31,7 @@ add_library(clausewitz_kit STATIC
     src/mp_transfer.cpp
     src/asset_meta_cache.cpp
     src/save_pipeline_bridge.cpp
+    src/physfs_async_save_spool.cpp
     src/vfs_dir_index.cpp
     src/deferred_checksum.cpp
     src/merkle_crc_pclmul.cpp

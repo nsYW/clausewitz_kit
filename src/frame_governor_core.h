@@ -27,6 +27,111 @@ struct PacingTelemetry {
     uint64_t throttled_frames   = 0u;
 };
 
+struct TickCadenceConfig {
+    double ema_alpha               = 0.25;   // 75/25 EMA smoothing (HOI4 & Stellaris)
+    double max_valid_period_ms     = 5000.0; // Ignore pause / menu gaps >= this
+    double fast_period_threshold_ms = 450.0; // Period threshold for Speed-5 detection (HOI4: ~170ms, Stellaris: 450ms)
+    double cpu_bound_work_ms       = 35.0;   // Late-game CPU-bound tick work threshold
+    double cpu_bound_gap_ratio     = 2.5;    // Max inter-tick sleep gap ratio vs work_ms
+    double cpu_bound_gap_bias_ms   = 80.0;   // Additive bias for CPU-bound gap check
+    double heavy_tick_work_ms      = 80.0;   // Protect Speed-5 state across heavy late-game ticks
+    int    fast_streak_activate    = 2;      // Consecutive fast ticks required to enter Speed-5
+    int    slow_streak_deactivate  = 3;      // Consecutive slow light ticks required to exit Speed-5
+    bool   use_ema_for_fast_check  = false;  // true: compare ema_period < threshold (HOI4); false: instant period (Stellaris)
+};
+
+// Lightweight header-only tick cadence & Speed-5 detector (matches HOI4 & Stellaris governors).
+class TickCadenceTracker {
+public:
+    TickCadenceTracker() noexcept = default;
+    explicit TickCadenceTracker(const TickCadenceConfig& cfg) noexcept : cfg_(cfg) {}
+
+    void Configure(const TickCadenceConfig& cfg) noexcept {
+        cfg_ = cfg;
+        if (!(cfg_.ema_alpha > 0.0 && cfg_.ema_alpha <= 1.0)) cfg_.ema_alpha = 0.25;
+        if (cfg_.fast_streak_activate < 1) cfg_.fast_streak_activate = 1;
+        if (cfg_.slow_streak_deactivate < 1) cfg_.slow_streak_deactivate = 1;
+    }
+
+    void Reset(double init_period_ms = 300.0, double init_work_ms = 10.0) noexcept {
+        speed5_active_.store(false, std::memory_order_relaxed);
+        prev_start_ms_ = 0.0;
+        prev_end_ms_   = 0.0;
+        prev_work_ms_  = 0.0;
+        ema_period_ms_ = init_period_ms;
+        ema_work_ms_   = init_work_ms;
+        fast_streak_   = 0;
+        slow_streak_   = 0;
+        tick_count_    = 0u;
+    }
+
+    // Records a completed simulation tick [start_ms, end_ms] and returns whether Speed-5 is active.
+    bool OnTick(double start_ms, double end_ms) noexcept {
+        ++tick_count_;
+        const double work_ms = (end_ms > start_ms) ? (end_ms - start_ms) : 0.0;
+        const double a = cfg_.ema_alpha;
+        ema_work_ms_ = ema_work_ms_ * (1.0 - a) + work_ms * a;
+
+        if (prev_start_ms_ > 0.0 && start_ms > prev_start_ms_) {
+            const double period = start_ms - prev_start_ms_;
+            const double gap    = (prev_end_ms_ > 0.0 && start_ms > prev_end_ms_)
+                                  ? (start_ms - prev_end_ms_) : 0.0;
+            if (period > 0.0 && period < cfg_.max_valid_period_ms) {
+                ema_period_ms_ = ema_period_ms_ * (1.0 - a) + period * a;
+                const double metric = cfg_.use_ema_for_fast_check ? ema_period_ms_ : period;
+                const bool is_fast =
+                    (metric <= cfg_.fast_period_threshold_ms) ||
+                    (work_ms >= cfg_.cpu_bound_work_ms &&
+                     gap <= (work_ms * cfg_.cpu_bound_gap_ratio + cfg_.cpu_bound_gap_bias_ms));
+                if (is_fast) {
+                    slow_streak_ = 0;
+                    if (fast_streak_ < 64) ++fast_streak_;
+                    if (fast_streak_ >= cfg_.fast_streak_activate) {
+                        speed5_active_.store(true, std::memory_order_relaxed);
+                    }
+                } else {
+                    const bool heavy_tick = (cfg_.heavy_tick_work_ms > 0.0) &&
+                        ((work_ms > cfg_.heavy_tick_work_ms) || (prev_work_ms_ > cfg_.heavy_tick_work_ms));
+                    if (!heavy_tick) {
+                        fast_streak_ = 0;
+                        if (slow_streak_ < 64) ++slow_streak_;
+                        if (slow_streak_ >= cfg_.slow_streak_deactivate) {
+                            speed5_active_.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
+        prev_start_ms_ = start_ms;
+        prev_end_ms_   = end_ms;
+        prev_work_ms_  = work_ms;
+        return speed5_active_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool IsSpeed5Active() const noexcept {
+        return speed5_active_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] double   EmaPeriodMs() const noexcept { return ema_period_ms_; }
+    [[nodiscard]] double   EmaWorkMs() const noexcept   { return ema_work_ms_; }
+    [[nodiscard]] int      FastStreak() const noexcept  { return fast_streak_; }
+    [[nodiscard]] int      SlowStreak() const noexcept  { return slow_streak_; }
+    [[nodiscard]] uint64_t TickCount() const noexcept   { return tick_count_; }
+    [[nodiscard]] const TickCadenceConfig& Config() const noexcept { return cfg_; }
+
+private:
+    TickCadenceConfig cfg_{};
+    std::atomic<bool> speed5_active_{false};
+    double            prev_start_ms_ = 0.0;
+    double            prev_end_ms_   = 0.0;
+    double            prev_work_ms_  = 0.0;
+    double            ema_period_ms_ = 300.0;
+    double            ema_work_ms_   = 10.0;
+    int               fast_streak_   = 0;
+    int               slow_streak_   = 0;
+    uint64_t          tick_count_    = 0u;
+};
+
 class GovernorCore {
 public:
     void Init(const GovernorPolicy& policy);
@@ -47,6 +152,18 @@ public:
     bool HasPendingUserInputMessage() const noexcept;
     uint32_t GetInputIdleMs() const noexcept;
     bool IsProcessForeground(bool fallback_val) const noexcept;
+
+    // Cached foreground-window check (avoids calling GetForegroundWindow on every hot call).
+    bool IsGameForegroundCached(double now_ms, double cache_ms = 100.0) noexcept;
+
+    // Zero-hook user-interactivity check: HasPendingUserInputMessage() || GetInputIdleMs() < grace_ms,
+    // automatically stamping NotifyCameraInput(now_ms) when interactive.
+    bool IsUserInteractiveZeroHook(double now_ms,
+                                   double grace_ms,
+                                   bool require_foreground = true) noexcept;
+
+    // Convenience millisecond wrapper over notify_camera_input(uint64_t now_us).
+    void NotifyCameraInput(double now_ms) noexcept;
 
     bool IsUserIdle(double now_ms, uint32_t grace_ms, bool instant_queue_check) noexcept;
 
@@ -158,6 +275,12 @@ private:
     int64_t                       imc_int_us_q16_ = 0;
     bool                          imc_initialized_ = false;
     P2Quantile95                  p2_render_p95_{};
+
+    // Tail-appended cached foreground & zero-hook interactivity state (all <= 8B aligned).
+    std::atomic<uint64_t>         fg_cache_last_ms_bits_{0};
+    std::atomic<uint64_t>         last_zero_hook_input_ms_bits_{0};
+    std::atomic<bool>             fg_cache_val_{true};
+    std::atomic<bool>             fg_cache_valid_{false};
 };
 
 using FrameGovernorCore = GovernorCore;

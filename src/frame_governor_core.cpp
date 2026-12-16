@@ -174,6 +174,10 @@ void GovernorCore::Init(const GovernorPolicy& policy) {
     imc_initialized_ = false;
     p2_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
+    fg_cache_last_ms_bits_.store(0u, std::memory_order_relaxed);
+    last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
+    fg_cache_val_.store(true, std::memory_order_relaxed);
+    fg_cache_valid_.store(false, std::memory_order_relaxed);
 }
 
 double GovernorCore::NowMs() const noexcept {
@@ -259,7 +263,48 @@ bool GovernorCore::IsProcessForeground(bool fallback_val) const noexcept {
     if (!fg) return fallback_val;
     DWORD fg_pid = 0;
     GetWindowThreadProcessId(fg, &fg_pid);
-    return fg_pid == cur_pid_;
+    const uint32_t self_pid = (cur_pid_ != 0u) ? cur_pid_ : static_cast<uint32_t>(GetCurrentProcessId());
+    return fg_pid == self_pid;
+}
+
+bool GovernorCore::IsGameForegroundCached(double now_ms, double cache_ms) noexcept {
+    if (fg_cache_valid_.load(std::memory_order_acquire) && cache_ms > 0.0) {
+        const double last_ms = BitsToDouble(fg_cache_last_ms_bits_.load(std::memory_order_relaxed));
+        const double dt = now_ms - last_ms;
+        if (dt >= 0.0 && dt < cache_ms) {
+            return fg_cache_val_.load(std::memory_order_relaxed);
+        }
+    }
+    const bool is_fg = IsProcessForeground(false);
+    fg_cache_last_ms_bits_.store(DoubleToBits(now_ms), std::memory_order_relaxed);
+    fg_cache_val_.store(is_fg, std::memory_order_relaxed);
+    fg_cache_valid_.store(true, std::memory_order_release);
+    return is_fg;
+}
+
+void GovernorCore::NotifyCameraInput(double now_ms) noexcept {
+    const uint64_t now_us = (now_ms > 0.0)
+        ? static_cast<uint64_t>(now_ms * 1000.0)
+        : NowUs();
+    notify_camera_input(now_us);
+}
+
+bool GovernorCore::IsUserInteractiveZeroHook(double now_ms,
+                                             double grace_ms,
+                                             bool require_foreground) noexcept {
+    if (require_foreground && !IsGameForegroundCached(now_ms)) {
+        return false;
+    }
+    const uint32_t grace_u32 = (grace_ms > 0.0)
+        ? ((grace_ms >= 4294967295.0) ? 0xFFFFFFFFu : static_cast<uint32_t>(grace_ms))
+        : 0u;
+    if (HasPendingUserInputMessage() || (grace_u32 > 0u && GetInputIdleMs() < grace_u32)) {
+        last_zero_hook_input_ms_bits_.store(DoubleToBits(now_ms), std::memory_order_relaxed);
+        NotifyCameraInput(now_ms);
+        return true;
+    }
+    const double last_in = BitsToDouble(last_zero_hook_input_ms_bits_.load(std::memory_order_relaxed));
+    return (last_in > 0.0) && (grace_ms > 0.0) && (now_ms >= last_in) && ((now_ms - last_in) < grace_ms);
 }
 
 bool GovernorCore::IsUserIdle(double now_ms, uint32_t grace_ms, bool instant_queue_check) noexcept {
@@ -641,6 +686,10 @@ void GovernorCore::reset_pacing_telemetry() noexcept {
     imc_initialized_ = false;
     p2_render_p95_.Reset();
     ctrl_lock_.clear(std::memory_order_release);
+    fg_cache_last_ms_bits_.store(0u, std::memory_order_relaxed);
+    last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
+    fg_cache_val_.store(true, std::memory_order_relaxed);
+    fg_cache_valid_.store(false, std::memory_order_relaxed);
 }
 
 }

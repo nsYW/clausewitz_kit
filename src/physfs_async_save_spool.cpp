@@ -1,0 +1,843 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "physfs_async_save_spool.h"
+#include "physfs_vfs_cache.h"
+#include "hook_util.h"
+#include "x64_len_dec.h"
+
+#include <cstring>
+#include <new>
+#include <utility>
+
+namespace ckit::save {
+
+namespace {
+
+static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized");
+
+using FnPhysfsOpenWrite   = void*(__fastcall*)(const char* fname);
+using FnPhysfsDoOpenWrite = void*(__fastcall*)(const char* fname, int appending);
+using FnPhysfsWriteBytes  = int64_t(__fastcall*)(void* file, const void* buf, uint64_t len);
+using FnPhysfsWrite       = int64_t(__fastcall*)(void* file, const void* buf, uint32_t obj_sz, uint32_t obj_cnt);
+using FnPhysfsFlush       = int(__fastcall*)(void* file);
+using FnPhysfsTell        = int64_t(__fastcall*)(void* file);
+using FnPhysfsSeek        = int(__fastcall*)(void* file, uint64_t pos);
+using FnPhysfsFileLength  = int64_t(__fastcall*)(void* file);
+using FnPhysfsClose       = int(__fastcall*)(void* file);
+using FnPhysfsGetWriteDir = const char*(__fastcall*)();
+using FnPhysfsOpenRead    = void*(__fastcall*)(const char* fname);
+using FnPhysfsOpenAppend  = void*(__fastcall*)(const char* fname);
+using FnPhysfsDelete      = int(__fastcall*)(const char* fname);
+using FnPhysfsStat        = int(__fastcall*)(const char* fname, void* st);
+using FnPhysfsExists      = int(__fastcall*)(const char* fname);
+using FnPhysfsEnumerate   = int(__fastcall*)(const char* dir, void* cb, void* data);
+using FnPhysfsEnumFiles   = char**(__fastcall*)(const char* dir);
+using FnPhysfsDeinit      = int(__fastcall*)();
+using FnMoveFileExW       = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
+using FnDeleteFileW       = BOOL(WINAPI*)(LPCWSTR);
+
+std::atomic<PhysfsAsyncSaveSpool*> g_active_instance{nullptr};
+
+FnPhysfsOpenWrite          g_orig_open_write    = nullptr;
+FnPhysfsDoOpenWrite        g_orig_do_open_write = nullptr;
+FnPhysfsWriteBytes         g_orig_write_bytes   = nullptr;
+FnPhysfsWrite              g_orig_write         = nullptr;
+FnPhysfsFlush              g_orig_flush         = nullptr;
+FnPhysfsTell               g_orig_tell          = nullptr;
+FnPhysfsSeek               g_orig_seek          = nullptr;
+FnPhysfsFileLength         g_orig_file_length   = nullptr;
+FnPhysfsClose              g_orig_close         = nullptr;
+FnPhysfsGetWriteDir        g_get_write_dir      = nullptr;
+FnPhysfsOpenRead           g_orig_open_read     = nullptr;
+FnPhysfsOpenAppend         g_orig_open_append   = nullptr;
+FnPhysfsDelete             g_orig_delete        = nullptr;
+FnPhysfsStat               g_orig_stat          = nullptr;
+FnPhysfsExists             g_orig_exists        = nullptr;
+FnPhysfsEnumerate          g_orig_enumerate     = nullptr;
+FnPhysfsEnumFiles          g_orig_enum_files    = nullptr;
+FnPhysfsDeinit             g_orig_deinit        = nullptr;
+std::atomic<FnMoveFileExW> g_orig_move_file_ex_w{nullptr};
+std::atomic<FnDeleteFileW> g_orig_delete_file_w{nullptr};
+
+inline char ToLowerAscii(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+}
+
+bool Utf8ToWide(const char* src, std::wstring& out) {
+    out.clear();
+    if (!src || !src[0]) return false;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
+    if (n <= 1) return false;
+    out.resize(static_cast<size_t>(n - 1));
+    return MultiByteToWideChar(CP_UTF8, 0, src, -1, out.data(), n) == n;
+}
+
+void EnsureParentDirExistsW(const std::wstring& file_path) {
+    const size_t slash = file_path.rfind(L'\\');
+    if (slash == std::wstring::npos || slash <= 2u) return;
+    std::wstring dir = file_path.substr(0u, slash);
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
+                                      const char* plain,
+                                      const char* mangled_prefix) noexcept {
+    if (!host_base) return nullptr;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(host_base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return nullptr;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            host_base + static_cast<size_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return nullptr;
+        }
+        const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
+        const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dd.VirtualAddress || dd.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
+            dd.VirtualAddress >= img_sz) {
+            return nullptr;
+        }
+        const auto* exp   = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(host_base + dd.VirtualAddress);
+        const auto* names = reinterpret_cast<const uint32_t*>(host_base + exp->AddressOfNames);
+        const auto* ords  = reinterpret_cast<const uint16_t*>(host_base + exp->AddressOfNameOrdinals);
+        const auto* funcs = reinterpret_cast<const uint32_t*>(host_base + exp->AddressOfFunctions);
+        const size_t mlen = mangled_prefix ? std::strlen(mangled_prefix) : 0u;
+        void* found = nullptr;
+        uint32_t matches = 0u;
+        for (uint32_t i = 0u; i < exp->NumberOfNames; ++i) {
+            const uint32_t nrva = names[i];
+            if (!nrva || nrva >= img_sz) continue;
+            const char* sym = reinterpret_cast<const char*>(host_base + nrva);
+            const bool eq = (plain && std::strcmp(sym, plain) == 0) ||
+                            (mangled_prefix && std::strncmp(sym, mangled_prefix, mlen) == 0);
+            if (!eq) continue;
+            ++matches;
+            if (matches > 1u) return nullptr;
+            const uint16_t ord = ords[i];
+            if (ord >= exp->NumberOfFunctions) return nullptr;
+            const uint32_t frva = funcs[ord];
+            if (!frva || frva >= img_sz) return nullptr;
+            found = reinterpret_cast<void*>(host_base + frva);
+        }
+        return (matches == 1u) ? found : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
+    if (!open_write_fn) return nullptr;
+    __try {
+        const auto* c = reinterpret_cast<const uint8_t*>(open_write_fn);
+        // MSVC tail-call thunk: `33 D2 E9 <rel32>` (xor edx, edx; jmp doOpenWrite)
+        if (c[0] == 0x33u && c[1] == 0xD2u && c[2] == 0xE9u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, c + 3, 4u);
+            return const_cast<uint8_t*>(c + 7 + rel);
+        }
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+template <typename FnT>
+bool HookPhysfsExport(const char* name, void* target, void* detour, FnT& out_orig) {
+    if (!target || !detour) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(target);
+    uint8_t bytes[32]{};
+    if (!eng::patch::SafeReadBytes(addr, bytes, sizeof(bytes))) return false;
+
+    const size_t near_len = sig_x64::AutoComputeNearLen(bytes, sizeof(bytes), 5u);
+    if (near_len >= 5u && near_len <= 24u) {
+        void* orig = nullptr;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(bytes, sizeof(bytes), 14u);
+        if (eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 14u, detour, &orig) && orig) {
+            out_orig = reinterpret_cast<FnT>(orig);
+            return true;
+        }
+        return false;
+    }
+
+    // Relocatable short tail-call thunk fallback (e.g. Stellaris PHYSFS_openWrite / PHYSFS_exists).
+    const size_t reloc_len = sig_x64::AutoComputeRelocatableLen(bytes, sizeof(bytes), 5u);
+    if (reloc_len < 5u || reloc_len > 24u) return false;
+
+    size_t off = 0u;
+    sig_x64::InsnInfo last_ins{};
+    while (off < reloc_len) {
+        last_ins = sig_x64::DecodeInsn(bytes + off, reloc_len - off);
+        if (last_ins.len == 0u || off + last_ins.len > reloc_len) return false;
+        off += last_ins.len;
+    }
+    const size_t verified_fn_size = last_ins.is_direct_jmp_rel32 ? reloc_len : 0u;
+
+    void* orig = nullptr;
+    if (!eng::patch::InstallInlineVerified(name, addr, verified_fn_size, true, detour, &orig) || !orig) {
+        return false;
+    }
+    out_orig = reinterpret_cast<FnT>(orig);
+    return true;
+}
+
+void MaybeBarrierAscii(const char* fname) noexcept {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->HasPendingCommits() && inst->ShouldBarrierPath(fname)) {
+        inst->FlushBarrier();
+    }
+}
+
+void MaybeBarrierWide(LPCWSTR wpath) noexcept {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->HasPendingCommits() && inst->ShouldBarrierWidePath(wpath)) {
+        inst->FlushBarrier();
+    }
+}
+
+void StaticVfsSaveBarrier() noexcept {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->HasPendingCommits()) {
+        inst->FlushBarrier();
+    }
+}
+
+void* TryOpenSpoolCommon(const char* fname) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (!inst || !inst->IsActive() || !fname || !g_get_write_dir) return nullptr;
+    if (inst->IsBypassActive()) return nullptr;
+    if (!inst->ShouldSpoolPath(fname)) return nullptr;
+
+    const char* wdir = g_get_write_dir();
+    if (!wdir || !wdir[0]) return nullptr;
+
+    if (inst->FlushBeforeOpenWrite() && inst->HasPendingCommits()) {
+        inst->FlushBarrier();
+    }
+    return inst->OpenSpoolHandle(wdir, fname);
+}
+
+void* __fastcall DetourPhysfsOpenWrite(const char* fname) {
+    if (void* h = TryOpenSpoolCommon(fname)) {
+        return h;
+    }
+    MaybeBarrierAscii(fname);
+    return g_orig_open_write(fname);
+}
+
+void* __fastcall DetourPhysfsDoOpenWrite(const char* fname, int appending) {
+    if (appending == 0) {
+        if (void* h = TryOpenSpoolCommon(fname)) {
+            return h;
+        }
+    }
+    MaybeBarrierAscii(fname);
+    return g_orig_do_open_write(fname, appending);
+}
+
+int64_t __fastcall DetourPhysfsWriteBytes(void* file, const void* buf, uint64_t len) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->WriteBytes(file, buf, len);
+    }
+    return g_orig_write_bytes(file, buf, len);
+}
+
+int64_t __fastcall DetourPhysfsWrite(void* file, const void* buf, uint32_t obj_sz, uint32_t obj_cnt) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->WriteObjects(file, buf, obj_sz, obj_cnt);
+    }
+    return g_orig_write(file, buf, obj_sz, obj_cnt);
+}
+
+int __fastcall DetourPhysfsFlush(void* file) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->FlushHandle(file);
+    }
+    return g_orig_flush(file);
+}
+
+int64_t __fastcall DetourPhysfsTell(void* file) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->TellHandle(file);
+    }
+    return g_orig_tell(file);
+}
+
+int __fastcall DetourPhysfsSeek(void* file, uint64_t pos) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->SeekHandle(file, pos);
+    }
+    return g_orig_seek(file, pos);
+}
+
+int64_t __fastcall DetourPhysfsFileLength(void* file) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->FileLengthHandle(file);
+    }
+    return g_orig_file_length(file);
+}
+
+int __fastcall DetourPhysfsClose(void* file) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->CloseSpoolHandle(file);
+    }
+    return g_orig_close(file);
+}
+
+void* __fastcall DetourPhysfsOpenRead(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_open_read(fname);
+}
+
+void* __fastcall DetourPhysfsOpenAppend(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_open_append(fname);
+}
+
+int __fastcall DetourPhysfsDelete(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_delete(fname);
+}
+
+int __fastcall DetourPhysfsStat(const char* fname, void* st) {
+    MaybeBarrierAscii(fname);
+    return g_orig_stat(fname, st);
+}
+
+int __fastcall DetourPhysfsExists(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_exists(fname);
+}
+
+int __fastcall DetourPhysfsEnumerate(const char* dir, void* cb, void* data) {
+    MaybeBarrierAscii(dir);
+    return g_orig_enumerate(dir, cb, data);
+}
+
+char** __fastcall DetourPhysfsEnumFiles(const char* dir) {
+    MaybeBarrierAscii(dir);
+    return g_orig_enum_files(dir);
+}
+
+int __fastcall DetourPhysfsDeinit() {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst) {
+        inst->FlushBarrier();
+    }
+    return g_orig_deinit ? g_orig_deinit() : 1;
+}
+
+BOOL WINAPI DetourMoveFileExW(LPCWSTR lpExisting, LPCWSTR lpNew, DWORD dwFlags) {
+    MaybeBarrierWide(lpExisting);
+    MaybeBarrierWide(lpNew);
+    const FnMoveFileExW orig = g_orig_move_file_ex_w.load(std::memory_order_acquire);
+    return orig ? orig(lpExisting, lpNew, dwFlags) : FALSE;
+}
+
+BOOL WINAPI DetourDeleteFileW(LPCWSTR lpFileName) {
+    MaybeBarrierWide(lpFileName);
+    const FnDeleteFileW orig = g_orig_delete_file_w.load(std::memory_order_acquire);
+    return orig ? orig(lpFileName) : FALSE;
+}
+
+} // namespace
+
+PhysfsAsyncSaveSpool::PhysfsAsyncSaveSpool(size_t max_queue_depth) noexcept
+    : spool_(max_queue_depth > 0u ? max_queue_depth : 8u) {
+    InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
+}
+
+PhysfsAsyncSaveSpool::~PhysfsAsyncSaveSpool() {
+    Shutdown(false);
+}
+
+void PhysfsAsyncSaveSpool::ConfigureLimits(size_t max_spool_bytes,
+                                           size_t initial_reserve_bytes) noexcept {
+    max_spool_bytes_       = (max_spool_bytes > 0u) ? max_spool_bytes : (512u * 1024u * 1024u);
+    initial_reserve_bytes_ = initial_reserve_bytes;
+}
+
+bool PhysfsAsyncSaveSpool::ContainsSaveGamesAscii(const char* s) noexcept {
+    if (!s || !s[0]) return true;
+    if ((s[0] == '/' || s[0] == '\\') && s[1] == '\0') return true;
+    static constexpr char kNeedle[] = "save games";
+    constexpr size_t kN = sizeof(kNeedle) - 1u;
+    for (const char* p = s; *p; ++p) {
+        size_t k = 0u;
+        while (k < kN && p[k] && ToLowerAscii(p[k]) == kNeedle[k]) ++k;
+        if (k == kN) return true;
+    }
+    return false;
+}
+
+bool PhysfsAsyncSaveSpool::ContainsSaveGamesWide(const wchar_t* s) noexcept {
+    if (!s) return false;
+    static constexpr char kNeedle[] = "save games";
+    constexpr size_t kN = sizeof(kNeedle) - 1u;
+    for (const wchar_t* p = s; *p; ++p) {
+        size_t k = 0u;
+        while (k < kN && p[k]) {
+            wchar_t wc = p[k];
+            if (wc >= L'A' && wc <= L'Z') wc = static_cast<wchar_t>(wc + 32);
+            if (wc != static_cast<wchar_t>(kNeedle[k])) break;
+            ++k;
+        }
+        if (k == kN) return true;
+    }
+    return false;
+}
+
+bool PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(const char* write_dir_utf8,
+                                                  const char* rel_fname_utf8,
+                                                  std::wstring& out_path) {
+    out_path.clear();
+    if (!write_dir_utf8 || !write_dir_utf8[0] || !rel_fname_utf8 || !rel_fname_utf8[0]) {
+        return false;
+    }
+    // Reject path traversal and illegal Win32 filename characters in the relative path.
+    size_t rlen = 0u;
+    for (const char* p = rel_fname_utf8; *p; ++p) {
+        if (*p == ':' || *p == '*' || *p == '?') return false;
+        if (p[0] == '.' && p[1] == '.') return false;
+        ++rlen;
+        if (rlen > 1024u) return false;
+    }
+
+    std::wstring wdir, wrel;
+    if (!Utf8ToWide(write_dir_utf8, wdir) || !Utf8ToWide(rel_fname_utf8, wrel)) {
+        return false;
+    }
+    for (wchar_t& ch : wdir) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (!wdir.empty() && wdir.back() == L'\\') {
+        wdir.pop_back();
+    }
+    if (wdir.empty()) return false;
+
+    size_t start = 0u;
+    while (start < wrel.size() && (wrel[start] == L'/' || wrel[start] == L'\\')) {
+        ++start;
+    }
+    if (start >= wrel.size()) return false;
+
+    std::wstring norm_rel = wrel.substr(start);
+    for (wchar_t& ch : norm_rel) {
+        if (ch == L'/') ch = L'\\';
+    }
+    out_path = wdir + L'\\' + norm_rel;
+    return !out_path.empty();
+}
+
+bool PhysfsAsyncSaveSpool::ShouldSpoolPath(const char* fname) const noexcept {
+    return (should_spool_path_ != nullptr) && should_spool_path_(fname);
+}
+
+bool PhysfsAsyncSaveSpool::ShouldBarrierPath(const char* fname) const noexcept {
+    if (should_barrier_path_) {
+        return should_barrier_path_(fname);
+    }
+    return ContainsSaveGamesAscii(fname) ||
+           (should_spool_path_ != nullptr && should_spool_path_(fname));
+}
+
+bool PhysfsAsyncSaveSpool::ShouldBarrierWidePath(const wchar_t* wpath) const noexcept {
+    if (should_barrier_wide_path_) {
+        return should_barrier_wide_path_(wpath);
+    }
+    return ContainsSaveGamesWide(wpath);
+}
+
+bool PhysfsAsyncSaveSpool::IsBypassActive() const noexcept {
+    return (is_bypass_active_ != nullptr) && is_bypass_active_();
+}
+
+PhysfsAsyncSaveSpool::SpoolWriteHandle* PhysfsAsyncSaveSpool::LookupHandle(const void* handle) const noexcept {
+    if (!handle || active_handles_.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    auto* srw = reinterpret_cast<SRWLOCK*>(&handles_srw_storage_);
+    AcquireSRWLockShared(srw);
+    auto it = handles_.find(handle);
+    SpoolWriteHandle* h = (it != handles_.end()) ? it->second : nullptr;
+    ReleaseSRWLockShared(srw);
+    return h;
+}
+
+PhysfsAsyncSaveSpool::SpoolWriteHandle* PhysfsAsyncSaveSpool::TakeHandle(const void* handle) noexcept {
+    if (!handle || active_handles_.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
+    }
+    SpoolWriteHandle* h = nullptr;
+    auto* srw = reinterpret_cast<SRWLOCK*>(&handles_srw_storage_);
+    AcquireSRWLockExclusive(srw);
+    auto it = handles_.find(handle);
+    if (it != handles_.end()) {
+        h = it->second;
+        handles_.erase(it);
+        active_handles_.fetch_sub(1u, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(srw);
+    return h;
+}
+
+void* PhysfsAsyncSaveSpool::OpenSpoolHandle(const char* write_dir_utf8, const char* rel_fname_utf8) {
+    std::wstring full_target;
+    if (!NormalizeUtf8SavePathW(write_dir_utf8, rel_fname_utf8, full_target)) {
+        return nullptr;
+    }
+    EnsureParentDirExistsW(full_target);
+    auto* h = new (std::nothrow) SpoolWriteHandle();
+    if (!h) return nullptr;
+
+    h->target_path = std::move(full_target);
+    if (initial_reserve_bytes_ > 0u) {
+        try {
+            h->buf.reserve(initial_reserve_bytes_);
+        } catch (...) {
+            delete h;
+            return nullptr;
+        }
+    }
+
+    auto* srw = reinterpret_cast<SRWLOCK*>(&handles_srw_storage_);
+    AcquireSRWLockExclusive(srw);
+    handles_.emplace(h, h);
+    active_handles_.fetch_add(1u, std::memory_order_release);
+    ReleaseSRWLockExclusive(srw);
+    return static_cast<void*>(h);
+}
+
+bool PhysfsAsyncSaveSpool::IsSpoolHandle(const void* handle) const noexcept {
+    return LookupHandle(handle) != nullptr;
+}
+
+int64_t PhysfsAsyncSaveSpool::WriteBytes(void* handle, const void* buf, uint64_t len) {
+    SpoolWriteHandle* h = LookupHandle(handle);
+    if (!h) return -1;
+    if (len == 0u) return 0;
+    if (!buf || h->overflowed) return -1;
+
+    const uint64_t end_pos = h->pos + len;
+    if (end_pos < h->pos || end_pos > static_cast<uint64_t>(max_spool_bytes_)) {
+        h->overflowed = true;
+        return -1;
+    }
+    try {
+        if (end_pos > h->buf.size()) {
+            h->buf.resize(static_cast<size_t>(end_pos));
+        }
+        std::memcpy(h->buf.data() + static_cast<size_t>(h->pos), buf, static_cast<size_t>(len));
+        h->pos = end_pos;
+        return static_cast<int64_t>(len);
+    } catch (...) {
+        h->overflowed = true;
+        return -1;
+    }
+}
+
+int64_t PhysfsAsyncSaveSpool::WriteObjects(void* handle, const void* buf, uint32_t obj_sz, uint32_t obj_cnt) {
+    if (obj_sz == 0u || obj_cnt == 0u) return 0;
+    const uint64_t total = static_cast<uint64_t>(obj_sz) * static_cast<uint64_t>(obj_cnt);
+    const int64_t written = WriteBytes(handle, buf, total);
+    return (written == static_cast<int64_t>(total)) ? static_cast<int64_t>(obj_cnt) : -1;
+}
+
+int PhysfsAsyncSaveSpool::FlushHandle(void* handle) noexcept {
+    return (LookupHandle(handle) != nullptr) ? 1 : 0;
+}
+
+int64_t PhysfsAsyncSaveSpool::TellHandle(void* handle) const noexcept {
+    SpoolWriteHandle* h = LookupHandle(handle);
+    return h ? static_cast<int64_t>(h->pos) : -1;
+}
+
+int PhysfsAsyncSaveSpool::SeekHandle(void* handle, uint64_t pos) {
+    SpoolWriteHandle* h = LookupHandle(handle);
+    if (!h) return 0;
+    if (pos > static_cast<uint64_t>(max_spool_bytes_)) return 0;
+    try {
+        if (pos > h->buf.size()) {
+            h->buf.resize(static_cast<size_t>(pos), 0u);
+        }
+        h->pos = pos;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int64_t PhysfsAsyncSaveSpool::FileLengthHandle(void* handle) const noexcept {
+    SpoolWriteHandle* h = LookupHandle(handle);
+    return h ? static_cast<int64_t>(h->buf.size()) : -1;
+}
+
+int PhysfsAsyncSaveSpool::CloseSpoolHandle(void* handle) {
+    SpoolWriteHandle* h = TakeHandle(handle);
+    if (!h) return 0;
+
+    bool ok = false;
+    const uint64_t nbytes = static_cast<uint64_t>(h->buf.size());
+    if (!h->overflowed) {
+        eng::save::ShardedSavePayload payload{};
+        payload.shards.resize(1u);
+        payload.shards[0].bytes       = std::move(h->buf);
+        payload.shards[0].start_index = 0u;
+        payload.shards[0].end_index   = 1u;
+
+        eng::save::SaveCommitRequest req{};
+        req.target_path = std::move(h->target_path);
+        req.payload     = std::move(payload);
+        req.mode        = eng::save::SaveCommitMode::AsyncBackground;
+
+        pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic<uint32_t>* pending_ptr = &pending_commits_;
+        req.on_complete = [pending_ptr](bool, uint64_t) noexcept {
+            pending_ptr->fetch_sub(1u, std::memory_order_release);
+        };
+
+        // AsyncCommitSpool::submit invokes on_complete(false, 0) on every failure path.
+        ok = spool_.submit(std::move(req));
+        if (ok) {
+            spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
+            spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+        } else {
+            sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    delete h;
+    return ok ? 1 : 0;
+}
+
+bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSaveSpoolConfig& cfg) {
+    if (!host_base || !cfg.should_spool_path) return false;
+
+    PhysfsAsyncSaveSpool* expected = nullptr;
+    if (!g_active_instance.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) {
+        return (expected == this) && active_.load(std::memory_order_acquire);
+    }
+
+    struct InstanceResetGuard {
+        PhysfsAsyncSaveSpool* self;
+        bool committed = false;
+        ~InstanceResetGuard() noexcept {
+            if (!committed) {
+                PhysfsAsyncSaveSpool* exp = self;
+                g_active_instance.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
+            }
+        }
+    } inst_guard{this, false};
+
+    ConfigureLimits(cfg.max_spool_bytes, cfg.initial_reserve_bytes);
+    flush_before_open_write_  = cfg.flush_before_open_write;
+    should_spool_path_        = cfg.should_spool_path;
+    should_barrier_path_      = cfg.should_barrier_path;
+    should_barrier_wide_path_ = cfg.should_barrier_wide_path;
+    is_bypass_active_         = cfg.is_bypass_active;
+
+    void* p_open_write  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openWrite",      "?PHYSFS_openWrite@@");
+    void* p_write_bytes = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",     "?PHYSFS_writeBytes@@");
+    void* p_write       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_write",          "?PHYSFS_write@@");
+    void* p_flush       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_flush",          "?PHYSFS_flush@@");
+    void* p_tell        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_tell",           "?PHYSFS_tell@@");
+    void* p_seek        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_seek",           "?PHYSFS_seek@@");
+    void* p_file_len    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_fileLength",     "?PHYSFS_fileLength@@");
+    void* p_close       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_close",          "?PHYSFS_close@@");
+    void* p_get_wdir    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_getWriteDir",    "?PHYSFS_getWriteDir@@");
+    void* p_open_read   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openRead",       "?PHYSFS_openRead@@");
+    void* p_open_append = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openAppend",     "?PHYSFS_openAppend@@");
+    void* p_delete      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_delete",         "?PHYSFS_delete@@");
+    void* p_stat        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_stat",           "?PHYSFS_stat@@");
+    void* p_exists      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",         "?PHYSFS_exists@@");
+    void* p_enumerate   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",      "?PHYSFS_enumerate@@");
+    void* p_enum_files  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
+    void* p_deinit      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit",         "?PHYSFS_deinit@@");
+
+    if (!p_open_write || !p_write_bytes || !p_flush || !p_tell ||
+        !p_seek || !p_file_len || !p_close || !p_get_wdir) {
+        return false;
+    }
+
+    eng::patch::PatchTransaction tx(false);
+    uint32_t hooks = 0u;
+    bool hooked_do_open = false;
+
+    if (void* p_do_open = DecodeTailJmpDoOpenWrite(p_open_write)) {
+        if (!HookPhysfsExport("CKIT_PHYSFS_doOpenWrite", p_do_open,
+                              reinterpret_cast<void*>(&DetourPhysfsDoOpenWrite), g_orig_do_open_write)) {
+            return false;
+        }
+        ++hooks;
+        hooked_do_open = true;
+    } else {
+        if (!HookPhysfsExport("CKIT_PHYSFS_openWrite", p_open_write,
+                              reinterpret_cast<void*>(&DetourPhysfsOpenWrite), g_orig_open_write)) {
+            return false;
+        }
+        ++hooks;
+    }
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_writeBytes", p_write_bytes,
+                          reinterpret_cast<void*>(&DetourPhysfsWriteBytes), g_orig_write_bytes)) return false;
+    ++hooks;
+
+    if (p_write && HookPhysfsExport("CKIT_PHYSFS_write", p_write,
+                                    reinterpret_cast<void*>(&DetourPhysfsWrite), g_orig_write)) {
+        ++hooks;
+    }
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_flush", p_flush,
+                          reinterpret_cast<void*>(&DetourPhysfsFlush), g_orig_flush)) return false;
+    ++hooks;
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_tell", p_tell,
+                          reinterpret_cast<void*>(&DetourPhysfsTell), g_orig_tell)) return false;
+    ++hooks;
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_seek", p_seek,
+                          reinterpret_cast<void*>(&DetourPhysfsSeek), g_orig_seek)) return false;
+    ++hooks;
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_fileLength", p_file_len,
+                          reinterpret_cast<void*>(&DetourPhysfsFileLength), g_orig_file_length)) return false;
+    ++hooks;
+
+    if (!HookPhysfsExport("CKIT_PHYSFS_close", p_close,
+                          reinterpret_cast<void*>(&DetourPhysfsClose), g_orig_close)) return false;
+    ++hooks;
+
+    g_get_write_dir = reinterpret_cast<FnPhysfsGetWriteDir>(p_get_wdir);
+
+    if (p_open_read && HookPhysfsExport("CKIT_PHYSFS_openRead_bar", p_open_read,
+                                        reinterpret_cast<void*>(&DetourPhysfsOpenRead), g_orig_open_read)) ++hooks;
+    if (!hooked_do_open && p_open_append &&
+        HookPhysfsExport("CKIT_PHYSFS_openAppend_bar", p_open_append,
+                         reinterpret_cast<void*>(&DetourPhysfsOpenAppend), g_orig_open_append)) ++hooks;
+    if (p_delete && HookPhysfsExport("CKIT_PHYSFS_delete_bar", p_delete,
+                                     reinterpret_cast<void*>(&DetourPhysfsDelete), g_orig_delete)) ++hooks;
+    if (p_stat && HookPhysfsExport("CKIT_PHYSFS_stat_bar", p_stat,
+                                   reinterpret_cast<void*>(&DetourPhysfsStat), g_orig_stat)) ++hooks;
+    if (p_exists && HookPhysfsExport("CKIT_PHYSFS_exists_bar", p_exists,
+                                     reinterpret_cast<void*>(&DetourPhysfsExists), g_orig_exists)) ++hooks;
+    if (p_enumerate && HookPhysfsExport("CKIT_PHYSFS_enumerate_bar", p_enumerate,
+                                        reinterpret_cast<void*>(&DetourPhysfsEnumerate), g_orig_enumerate)) ++hooks;
+    if (p_enum_files && HookPhysfsExport("CKIT_PHYSFS_enumFiles_bar", p_enum_files,
+                                         reinterpret_cast<void*>(&DetourPhysfsEnumFiles), g_orig_enum_files)) ++hooks;
+    if (p_deinit && HookPhysfsExport("CKIT_PHYSFS_deinit_bar", p_deinit,
+                                     reinterpret_cast<void*>(&DetourPhysfsDeinit), g_orig_deinit)) ++hooks;
+
+    if (cfg.hook_win32_file_barriers) {
+        const uintptr_t move_slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "MoveFileExW");
+        void* pre_move = nullptr;
+        if (move_slot && eng::patch::SafeReadBytes(move_slot, &pre_move, sizeof(pre_move)) && pre_move) {
+            g_orig_move_file_ex_w.store(reinterpret_cast<FnMoveFileExW>(pre_move), std::memory_order_release);
+            void* iat_orig = pre_move;
+            if (eng::patch::InstallIatHook("CKIT_IAT_MoveFileExW_bar", host_base, "kernel32.dll", "MoveFileExW",
+                                           reinterpret_cast<void*>(&DetourMoveFileExW), &iat_orig, true)) {
+                if (iat_orig) g_orig_move_file_ex_w.store(reinterpret_cast<FnMoveFileExW>(iat_orig), std::memory_order_release);
+                ++hooks;
+            }
+        }
+        const uintptr_t del_slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "DeleteFileW");
+        void* pre_del = nullptr;
+        if (del_slot && eng::patch::SafeReadBytes(del_slot, &pre_del, sizeof(pre_del)) && pre_del) {
+            g_orig_delete_file_w.store(reinterpret_cast<FnDeleteFileW>(pre_del), std::memory_order_release);
+            void* iat_orig = pre_del;
+            if (eng::patch::InstallIatHook("CKIT_IAT_DeleteFileW_bar", host_base, "kernel32.dll", "DeleteFileW",
+                                           reinterpret_cast<void*>(&DetourDeleteFileW), &iat_orig, true)) {
+                if (iat_orig) g_orig_delete_file_w.store(reinterpret_cast<FnDeleteFileW>(iat_orig), std::memory_order_release);
+                ++hooks;
+            }
+        }
+    }
+
+    (void)spool_.RegisterForProcessExitFlush();
+    if (cfg.install_exit_process_barrier) {
+        if (eng::save::InstallProcessExitFlushBarrier(host_base)) {
+            ++hooks;
+        }
+    }
+
+    tx.Commit();
+    if (cfg.register_vfs_save_barrier) {
+        ckit::vfs::SetSaveGamesBarrierCallback(&StaticVfsSaveBarrier);
+        registered_vfs_barrier_ = true;
+    }
+
+    hooks_installed_.store(hooks, std::memory_order_release);
+    active_.store(true, std::memory_order_release);
+    inst_guard.committed = true;
+    return true;
+}
+
+void PhysfsAsyncSaveSpool::FlushBarrier() noexcept {
+    if (pending_commits_.load(std::memory_order_acquire) != 0u) {
+        barrier_flushes_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    spool_.barrier_flush();
+}
+
+bool PhysfsAsyncSaveSpool::FlushBarrierTimeout(uint32_t timeout_ms) noexcept {
+    if (pending_commits_.load(std::memory_order_acquire) != 0u) {
+        barrier_flushes_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return spool_.barrier_flush_timeout(timeout_ms);
+}
+
+void PhysfsAsyncSaveSpool::Shutdown(bool process_terminating) noexcept {
+    active_.store(false, std::memory_order_release);
+    if (registered_vfs_barrier_) {
+        ckit::vfs::SetSaveGamesBarrierCallback(nullptr);
+        registered_vfs_barrier_ = false;
+    }
+    PhysfsAsyncSaveSpool* expected = this;
+    g_active_instance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+
+    spool_.UnregisterFromProcessExitFlush();
+    spool_.shutdown(process_terminating);
+
+    if (!process_terminating) {
+        auto* srw = reinterpret_cast<SRWLOCK*>(&handles_srw_storage_);
+        AcquireSRWLockExclusive(srw);
+        for (auto& kv : handles_) {
+            delete kv.second;
+        }
+        handles_.clear();
+        active_handles_.store(0u, std::memory_order_release);
+        ReleaseSRWLockExclusive(srw);
+    }
+}
+
+PhysfsAsyncSaveSpoolStats PhysfsAsyncSaveSpool::Stats() const noexcept {
+    PhysfsAsyncSaveSpoolStats st{};
+    st.hooks_installed = hooks_installed_.load(std::memory_order_relaxed);
+    st.active          = active_.load(std::memory_order_acquire) || (st.hooks_installed > 0u);
+    st.active_handles  = active_handles_.load(std::memory_order_relaxed);
+    st.pending_commits = pending_commits_.load(std::memory_order_relaxed);
+    st.spooled_saves   = spooled_saves_.load(std::memory_order_relaxed);
+    st.spooled_bytes   = spooled_bytes_.load(std::memory_order_relaxed);
+    st.barrier_flushes = barrier_flushes_.load(std::memory_order_relaxed);
+    st.sync_fallbacks  = sync_fallbacks_.load(std::memory_order_relaxed);
+
+    const auto t = spool_.telemetry();
+    st.commits_submitted   = t.jobs_submitted;
+    st.commits_completed   = t.jobs_completed;
+    st.commits_failed      = t.jobs_failed;
+    st.last_raw_bytes      = t.last_raw_bytes;
+    st.last_handoff_us     = t.last_handoff_us;
+    st.last_disk_commit_us = t.last_disk_commit_us;
+    return st;
+}
+
+} // namespace ckit::save
