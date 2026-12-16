@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "algo_bit_ops.h"
 
 namespace ckit::oos {
 
@@ -42,14 +43,8 @@ uint32_t Crc32cAuto(uint32_t init_crc, const void* data, size_t len) noexcept;
 // Non-linear 128-bit leaf hash (dual independent CRC32C channels + SplitMix64 finalizer).
 Hash128 HashCanonicalView128(uint32_t entity_id, const void* canonical_bytes, size_t len) noexcept;
 
-// Non-commutative internal Merkle combiner: Mix64(L) ^ rotl64(Mix64(R), 29).
 [[nodiscard]] inline uint64_t Mix64(uint64_t x) noexcept {
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27u;
-    x *= 0x94D049BB133111EBULL;
-    x ^= x >> 31u;
-    return x;
+    return ::eng::algo::bits::Mix64(x);
 }
 
 [[nodiscard]] inline uint64_t Rotl64(uint64_t x, uint32_t r) noexcept {

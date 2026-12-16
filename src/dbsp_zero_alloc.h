@@ -13,40 +13,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
+#include "algo_bit_ops.h"
 
 namespace ckit::dbsp {
 
 namespace detail {
 
-[[nodiscard]] inline constexpr uint64_t Mix64(uint64_t x) noexcept {
-    x ^= x >> 30u;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27u;
-    x *= 0x94D049BB133111EBULL;
-    x ^= x >> 31u;
-    return x;
-}
+using ::eng::algo::bits::Mix64;
+using ::eng::algo::bits::Ctz64;
 
-[[nodiscard]] inline uint32_t Ctz64(uint64_t x) noexcept {
-    if (x == 0ULL) return 64u;
-#if defined(_MSC_VER) && defined(_M_X64)
-    unsigned long idx = 0u;
-    _BitScanForward64(&idx, x);
-    return static_cast<uint32_t>(idx);
-#elif defined(__GNUC__) || defined(__clang__)
-    return static_cast<uint32_t>(__builtin_ctzll(x));
-#else
-    uint32_t n = 0u;
-    while ((x & 1ULL) == 0ULL) { x >>= 1u; ++n; }
-    return n;
-#endif
 }
-
-} // namespace detail
 
 template <typename KeyT, typename ValT>
 struct ZDelta {

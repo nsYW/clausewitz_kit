@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "algo_bit_ops.h"
 #include "ptr_hash.h"
 
 namespace ckit::mod {
@@ -213,12 +214,7 @@ private:
 template <typename KeyT>
 struct DefaultModifierKeyHasher {
     [[nodiscard]] static constexpr uint64_t Mix64(uint64_t x) noexcept {
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ULL;
-        x ^= x >> 27u;
-        x *= 0x94D049BB133111EBULL;
-        x ^= x >> 31u;
-        return x;
+        return ::eng::algo::bits::Mix64(x);
     }
 
     [[nodiscard]] static uint64_t HashBytes(const void* data, size_t len) noexcept {
