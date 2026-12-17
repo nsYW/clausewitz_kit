@@ -75,9 +75,12 @@ public:
     void ConfigureLimits(size_t max_spool_bytes, size_t initial_reserve_bytes) noexcept;
     void* OpenSpoolHandle(const char* write_dir_utf8, const char* rel_fname_utf8);
     [[nodiscard]] bool IsSpoolHandle(const void* handle) const noexcept;
+    [[nodiscard]] static bool IsActiveSpoolHandle(const void* handle) noexcept;
     int64_t WriteBytes(void* handle, const void* buf, uint64_t len);
     int64_t WriteObjects(void* handle, const void* buf, uint32_t obj_sz, uint32_t obj_cnt);
     int     FlushHandle(void* handle) noexcept;
+    int     SetBufferHandle(void* handle, uint64_t bufsize) noexcept;
+    int     EofHandle(void* handle) const noexcept;
     int64_t TellHandle(void* handle) const noexcept;
     int     SeekHandle(void* handle, uint64_t pos);
     int64_t FileLengthHandle(void* handle) const noexcept;

@@ -26,6 +26,10 @@ using FnPhysfsDoOpenWrite = void*(__fastcall*)(const char* fname, int appending)
 using FnPhysfsWriteBytes  = int64_t(__fastcall*)(void* file, const void* buf, uint64_t len);
 using FnPhysfsWrite       = int64_t(__fastcall*)(void* file, const void* buf, uint32_t obj_sz, uint32_t obj_cnt);
 using FnPhysfsFlush       = int(__fastcall*)(void* file);
+using FnPhysfsSetBuffer   = int(__fastcall*)(void* file, uint64_t bufsize);
+using FnPhysfsEof         = int(__fastcall*)(void* file);
+using FnPhysfsReadBytes   = int64_t(__fastcall*)(void* file, void* buf, uint64_t len);
+using FnPhysfsRead        = int64_t(__fastcall*)(void* file, void* buf, uint32_t obj_sz, uint32_t obj_cnt);
 using FnPhysfsTell        = int64_t(__fastcall*)(void* file);
 using FnPhysfsSeek        = int(__fastcall*)(void* file, uint64_t pos);
 using FnPhysfsFileLength  = int64_t(__fastcall*)(void* file);
@@ -49,6 +53,10 @@ FnPhysfsDoOpenWrite        g_orig_do_open_write = nullptr;
 FnPhysfsWriteBytes         g_orig_write_bytes   = nullptr;
 FnPhysfsWrite              g_orig_write         = nullptr;
 FnPhysfsFlush              g_orig_flush         = nullptr;
+FnPhysfsSetBuffer          g_orig_set_buffer    = nullptr;
+FnPhysfsEof                g_orig_eof           = nullptr;
+FnPhysfsReadBytes          g_orig_read_bytes    = nullptr;
+FnPhysfsRead               g_orig_read          = nullptr;
 FnPhysfsTell               g_orig_tell          = nullptr;
 FnPhysfsSeek               g_orig_seek          = nullptr;
 FnPhysfsFileLength         g_orig_file_length   = nullptr;
@@ -328,6 +336,38 @@ int __fastcall DetourPhysfsFlush(void* file) {
     return g_orig_flush(file);
 }
 
+int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->SetBufferHandle(file, bufsize);
+    }
+    return g_orig_set_buffer(file, bufsize);
+}
+
+int __fastcall DetourPhysfsEof(void* file) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return inst->EofHandle(file);
+    }
+    return g_orig_eof(file);
+}
+
+int64_t __fastcall DetourPhysfsReadBytes(void* file, void* buf, uint64_t len) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return -1;
+    }
+    return g_orig_read_bytes(file, buf, len);
+}
+
+int64_t __fastcall DetourPhysfsRead(void* file, void* buf, uint32_t obj_sz, uint32_t obj_cnt) {
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    if (inst && inst->IsSpoolHandle(file)) {
+        return -1;
+    }
+    return g_orig_read(file, buf, obj_sz, obj_cnt);
+}
+
 int64_t __fastcall DetourPhysfsTell(void* file) {
     PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
     if (inst && inst->IsSpoolHandle(file)) {
@@ -591,6 +631,12 @@ bool PhysfsAsyncSaveSpool::IsSpoolHandle(const void* handle) const noexcept {
     return LookupHandle(handle) != nullptr;
 }
 
+bool PhysfsAsyncSaveSpool::IsActiveSpoolHandle(const void* handle) noexcept {
+    if (!handle) return false;
+    PhysfsAsyncSaveSpool* inst = g_active_instance.load(std::memory_order_acquire);
+    return inst != nullptr && inst->IsSpoolHandle(handle);
+}
+
 int64_t PhysfsAsyncSaveSpool::WriteBytes(void* handle, const void* buf, uint64_t len) {
     SpoolWriteHandle* h = LookupHandle(handle);
     if (!h) return -1;
@@ -624,6 +670,16 @@ int64_t PhysfsAsyncSaveSpool::WriteObjects(void* handle, const void* buf, uint32
 
 int PhysfsAsyncSaveSpool::FlushHandle(void* handle) noexcept {
     return (LookupHandle(handle) != nullptr) ? 1 : 0;
+}
+
+int PhysfsAsyncSaveSpool::SetBufferHandle(void* handle, uint64_t) noexcept {
+    return (LookupHandle(handle) != nullptr) ? 1 : 0;
+}
+
+int PhysfsAsyncSaveSpool::EofHandle(void* handle) const noexcept {
+    SpoolWriteHandle* h = LookupHandle(handle);
+    if (!h) return 1;
+    return (h->pos >= static_cast<uint64_t>(h->buf.size())) ? 1 : 0;
 }
 
 int64_t PhysfsAsyncSaveSpool::TellHandle(void* handle) const noexcept {
@@ -758,6 +814,10 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     void* p_write_bytes = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",     "?PHYSFS_writeBytes@@");
     void* p_write       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_write",          "?PHYSFS_write@@");
     void* p_flush       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_flush",          "?PHYSFS_flush@@");
+    void* p_set_buffer  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_setBuffer",      "?PHYSFS_setBuffer@@");
+    void* p_eof         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_eof",            "?PHYSFS_eof@@");
+    void* p_read_bytes  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_readBytes",      "?PHYSFS_readBytes@@");
+    void* p_read        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_read",           "?PHYSFS_read@@");
     void* p_tell        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_tell",           "?PHYSFS_tell@@");
     void* p_seek        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_seek",           "?PHYSFS_seek@@");
     void* p_file_len    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_fileLength",     "?PHYSFS_fileLength@@");
@@ -808,6 +868,23 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     if (!HookPhysfsExport("CKIT_PHYSFS_flush", p_flush,
                           reinterpret_cast<void*>(&DetourPhysfsFlush), g_orig_flush)) return false;
     ++hooks;
+
+    if (p_set_buffer && HookPhysfsExport("CKIT_PHYSFS_setBuffer", p_set_buffer,
+                                         reinterpret_cast<void*>(&DetourPhysfsSetBuffer), g_orig_set_buffer)) {
+        ++hooks;
+    }
+    if (p_eof && HookPhysfsExport("CKIT_PHYSFS_eof", p_eof,
+                                  reinterpret_cast<void*>(&DetourPhysfsEof), g_orig_eof)) {
+        ++hooks;
+    }
+    if (p_read_bytes && HookPhysfsExport("CKIT_PHYSFS_readBytes", p_read_bytes,
+                                         reinterpret_cast<void*>(&DetourPhysfsReadBytes), g_orig_read_bytes)) {
+        ++hooks;
+    }
+    if (p_read && HookPhysfsExport("CKIT_PHYSFS_read", p_read,
+                                   reinterpret_cast<void*>(&DetourPhysfsRead), g_orig_read)) {
+        ++hooks;
+    }
 
     if (!HookPhysfsExport("CKIT_PHYSFS_tell", p_tell,
                           reinterpret_cast<void*>(&DetourPhysfsTell), g_orig_tell)) return false;
