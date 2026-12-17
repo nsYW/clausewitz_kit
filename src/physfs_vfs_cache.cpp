@@ -233,9 +233,6 @@ inline bool IsDeniedSegmentFast(const char* seg, size_t len) noexcept {
 }
 
 inline bool ContainsDeniedKeywordSinglePass(const char* s, size_t len) noexcept {
-    // Single-pass scan for non-extension denied substrings:
-    // "flagfiles"(9), "settings.txt"(12), "dlc_load.json"(13), "continue_game.json"(18),
-    // "pdx_settings"(12), "dlc_signature"(13), "shader_cache"(12), "playsets"(8).
     if (len < 8u) return false;
     for (size_t i = 0u; i + 8u <= len; ++i) {
         const size_t rem = len - i;
@@ -494,7 +491,6 @@ struct PhysfsVfsCache::Impl {
         norm[nlen] = '\0';
         orig[nlen] = '\0';
 
-        // Recompute last_sep_pos if trailing slashes were trimmed.
         if (last_sep_pos >= nlen) {
             const char* ls = std::strrchr(norm, '\\');
             if (!ls || ls <= norm + 2) return false;
@@ -507,7 +503,6 @@ struct PhysfsVfsCache::Impl {
         const size_t blen = nlen - plen - 1u;
         if (blen == 0u || bptr[blen - 1u] == '.' || bptr[blen - 1u] == ' ') return false;
 
-        // O(1) suffix-extension switch via last_dot_pos on basename.
         if (last_dot_pos > last_sep_pos && last_dot_pos + 1u < nlen) {
             const char*  ext  = norm + last_dot_pos + 1u;
             const size_t elen = nlen - (last_dot_pos + 1u);
@@ -516,7 +511,6 @@ struct PhysfsVfsCache::Impl {
             }
         }
 
-        // Single-pass segment scan using first-char prefix table (replaces ~40 HasPathSeg/strstr calls).
         size_t seg_start = 3u;
         while (seg_start < nlen) {
             size_t seg_end = seg_start;
@@ -878,7 +872,6 @@ bool PhysfsVfsCache::TryNegativeDirEnumW(const wchar_t* wpattern, uint32_t& out_
         if (wc >= 0x80u || wc < 0x20u || n >= 1000u) return false;
         ascii[n++] = static_cast<char>(wc);
     }
-    // Only handle directory wildcard enumerations ending with "\*" or "/*"
     if (n < 6u || ascii[n - 1u] != '*' || (ascii[n - 2u] != '\\' && ascii[n - 2u] != '/')) {
         return false;
     }
@@ -1005,7 +998,7 @@ BOOL WINAPI DetourGetFileAttributesExW(LPCWSTR lpFileName,
             }
         }
     }
-    // Zero-RMW steady-state bypass BEFORE ActiveIatCallGuard atomic fetch_add/sub.
+    // Zero-RMW steady-state bypass before ActiveIatCallGuard atomic fetch_add/sub.
     if (g_iat_startup_done.load(std::memory_order_acquire) ||
         g_iat_vfs_cache.load(std::memory_order_acquire) == nullptr) {
         const FnGetFileAttributesExW orig_fn = g_orig_get_file_attr_ex_w.load(std::memory_order_acquire);
@@ -1169,7 +1162,6 @@ static bool ResolvePhysfsExportsExSeh(HMODULE hMod, PhysfsExportsEx& out, bool c
 
                 const uint32_t cnt = ++match_counts[s];
                 if (cnt > 1u) {
-                    // Fail closed on overloaded/ambiguous ?fn@@ matches.
                     match_ptrs[s] = nullptr;
                     if (kSpecs[s].is_freeze) {
                         freeze_sig = PhysfsFreezeSig::Unknown;
@@ -1214,7 +1206,7 @@ static bool ResolvePhysfsExportsExSeh(HMODULE hMod, PhysfsExportsEx& out, bool c
     }
 }
 
-} // namespace
+}
 
 bool ResolvePhysfsExports(uintptr_t host_base, PhysfsExports& out) noexcept {
     out = PhysfsExports{};
@@ -1361,7 +1353,7 @@ HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
             }
         }
     }
-    // Zero-RMW steady-state bypass BEFORE ActiveSeqCallGuard atomic fetch_add/sub.
+    // Zero-RMW steady-state bypass before ActiveSeqCallGuard atomic fetch_add/sub.
     if (g_seq_startup_done.load(std::memory_order_acquire) ||
         g_seq_cache.load(std::memory_order_acquire) == nullptr) {
         const FnCreateFileW orig = g_orig_create_file_w.load(std::memory_order_acquire);
@@ -1419,7 +1411,7 @@ HANDLE WINAPI DetourCreateFileWSeqHint(LPCWSTR lpFileName,
     return h;
 }
 
-} // namespace
+}
 
 bool InstallStartupSeqReadHintIat(uintptr_t host_base,
                                   PhysfsVfsCache* cache,
@@ -1495,7 +1487,7 @@ HANDLE WINAPI DetourFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFind
             }
         }
     }
-    // Zero-RMW steady-state bypass BEFORE ActiveFfCallGuard atomic fetch_add/sub.
+    // Zero-RMW steady-state bypass before ActiveFfCallGuard atomic fetch_add/sub.
     if (g_ff_startup_done.load(std::memory_order_acquire) ||
         g_ff_cache.load(std::memory_order_acquire) == nullptr) {
         const FnFindFirstFileW orig = g_orig_find_first_file_w.load(std::memory_order_acquire);
@@ -1529,7 +1521,7 @@ HANDLE WINAPI DetourFindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFind
     return orig ? orig(lpFileName, lpFindFileData) : INVALID_HANDLE_VALUE;
 }
 
-} // namespace
+}
 
 bool InstallStartupFindFirstAccelIat(uintptr_t host_base,
                                      PhysfsVfsCache* cache,

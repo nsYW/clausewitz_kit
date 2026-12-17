@@ -48,7 +48,7 @@ struct SubsystemSpec {
     const uint16_t* req_offs                  = nullptr;
     size_t          req_off_count             = 0;
     ExtraCheckFn    extra_check               = nullptr;
-    // Tail-appended tier & Prologue Safety Gate fields (preserves aggregate-init ABI):
+    // Append-only fields for aggregate-init ABI compatibility.
     uint8_t         wave_tier                 = 2u;
     const uint16_t* req_inline_hook_syms      = nullptr;
     size_t          req_inline_hook_sym_count = 0u;
@@ -519,4 +519,4 @@ private:
     std::atomic<uint64_t>    enabled_mask_{0ULL};
 };
 
-} // namespace ckit::caps
+}

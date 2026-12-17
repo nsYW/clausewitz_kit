@@ -39,11 +39,10 @@ int32_t ComputeAdaptiveChunkSize(size_t total_bytes,
     if (target < pol.min_chunk_bytes) target = pol.min_chunk_bytes;
     if (target > pol.max_chunk_bytes) target = pol.max_chunk_bytes;
 
-    // Hard safety cap: Base64 wire payload MUST stay strictly below 1 MB Steam/Nakama limit.
+    // Base64 wire payload must stay strictly below 1 MB Steam/Nakama limit.
     constexpr uint32_t kSafeRawCap = 640u * 1024u;
     if (target > kSafeRawCap) target = kSafeRawCap;
 
-    // Never exceed total_bytes (avoids degenerate chunk_size > total_bytes).
     if (total_bytes < static_cast<size_t>(target)) {
         return static_cast<int32_t>(total_bytes);
     }
@@ -294,8 +293,7 @@ PumpPlan TransferWindowManager::OnUpdateTick(uintptr_t transfer_key, double now_
         return plan;
     }
 
-    // Before kickoff ACK (-1) arrives (nothing sent yet), let vanilla CLargeFile::Update handle
-    // initial CStartFileTransfer timeout / abort cleanly so lost kickoff never hangs forever.
+    // Before kickoff ACK (-1), let vanilla CLargeFile::Update handle timeout/abort so lost kickoff cannot hang.
     if (s.max_sent < 0 && s.next_sent < 0 && s.last_acked < 0 && !s.backpressure_paused && !s.in_retransmit_probe) {
         return plan;
     }

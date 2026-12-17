@@ -240,7 +240,7 @@ void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
     if (!open_write_fn) return nullptr;
     __try {
         const auto* c = reinterpret_cast<const uint8_t*>(open_write_fn);
-        // MSVC tail-call thunk: `33 D2 E9 <rel32>` (xor edx, edx; jmp doOpenWrite)
+        // MSVC tail-call thunk: 33 D2 E9 <rel32> (xor edx, edx; jmp doOpenWrite).
         if (c[0] == 0x33u && c[1] == 0xD2u && c[2] == 0xE9u) {
             int32_t rel = 0;
             std::memcpy(&rel, c + 3, 4u);
@@ -272,7 +272,6 @@ bool HookPhysfsExport(const char* name, void* target, void* detour, FnT& out_ori
         return false;
     }
 
-    // Relocatable short tail-call thunk fallback (e.g. Clausewitz PHYSFS_openWrite / PHYSFS_exists).
     const size_t reloc_len = sig_x64::AutoComputeRelocatableLen(bytes, sizeof(bytes), 5u);
     if (reloc_len < 5u || reloc_len > 24u) return false;
 
@@ -526,7 +525,7 @@ BOOL WINAPI DetourDeleteFileW(LPCWSTR lpFileName) {
     return orig ? orig(lpFileName) : FALSE;
 }
 
-} // namespace
+}
 
 PhysfsAsyncSaveSpool::PhysfsAsyncSaveSpool(size_t max_queue_depth) noexcept
     : spool_(max_queue_depth > 0u ? max_queue_depth : 8u) {
@@ -1249,4 +1248,4 @@ PhysfsAsyncSaveSpoolStats PhysfsAsyncSaveSpool::Stats() const noexcept {
     return st;
 }
 
-} // namespace ckit::save
+}

@@ -128,7 +128,6 @@ inline void RestoreDataTableSlot(uintptr_t module_base, uintptr_t slot_rva, FnPt
     orig = nullptr;
 }
 
-// Maps (wrapper, native_tex) -> TextureLevel0Desc to avoid D3D9 device-lock GetLevelDesc(0) calls.
 struct TextureLevel0Desc {
     uint32_t width  = 0u;
     uint32_t height = 0u;
@@ -276,7 +275,6 @@ public:
         ++stats_.stores;
     }
 
-    // Evicts all cached descriptors associated with `wrapper` (e.g. on CTexture release/reload).
     size_t evict_wrapper(uintptr_t wrapper) noexcept {
         if (wrapper == 0u || slots_.empty()) {
             return 0u;
@@ -306,7 +304,6 @@ public:
         return evicted;
     }
 
-    // Clears all cached entries on D3D9 Reset / LostDevice.
     void on_device_reset() noexcept {
         for (Slot& s : slots_) {
             s.state      = kEmpty;
@@ -388,7 +385,6 @@ private:
             slots_.swap(fresh);
             tombstones_ = 0u;
         } catch (...) {
-            // Leave table intact on allocation failure; remain noexcept-safe.
         }
     }
 
@@ -409,7 +405,6 @@ private:
     TextureDescCacheStats stats_{};
 };
 
-// Single-threaded D3D9 pixel-upload coalescer keyed by slot_ptr; flushes in ascending slot_ptr order.
 struct GfxUploadRegion {
     uintptr_t            slot_ptr  = 0u;
     uint32_t             width     = 0u;
@@ -486,7 +481,6 @@ public:
         stats_.bytes_staged += static_cast<uint64_t>(byte_len);
     }
 
-    // Re-entrancy safe: moves dirty entries to a local batch before invoking fn in ascending slot_ptr order.
     template <typename UploadFn>
     size_t flush(UploadFn&& fn) {
         if (dirty_count_ == 0u) {

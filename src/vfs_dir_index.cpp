@@ -66,8 +66,6 @@ constexpr unsigned char LowerAsciiByte(unsigned char c) noexcept {
     return c;
 }
 
-// Checks whether a raw query path contains absolute-path markers, embedded NUL,
-// or parent traversal segments ("..") that must bypass the relative VFS index.
 bool HasUnsafeRelativePathSyntax(std::string_view sv) noexcept {
     if (sv.size() >= 2u && sv[0] == '\\' && sv[1] == '\\') {
         return true;
@@ -94,18 +92,12 @@ bool HasUnsafeRelativePathSyntax(std::string_view sv) noexcept {
     return false;
 }
 
-// Zero-allocation streaming segment-based normalizer for relative UTF-8 paths:
-// - Maps '\' -> '/'
-// - Collapses repeated slashes "//" -> "/"
-// - Strips leading/internal/trailing "." segments and leading/trailing slashes
-// - Lowercases ASCII 'A'-'Z' -> 'a'-'z'
 class NormalizedVfsPathCursor {
 public:
     explicit NormalizedVfsPathCursor(std::string_view sv) noexcept : sv_(sv) {
         advance_to_next_segment();
     }
 
-    // Returns next normalized byte [0..255], or -1 at end of stream.
     [[nodiscard]] int next() noexcept {
         if (emit_slash_) {
             emit_slash_ = false;
@@ -211,8 +203,6 @@ void AppendCodepointUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-// Deterministic UTF-16 -> UTF-8 conversion (handles surrogate pairs identically
-// to the streaming wide path hasher).
 std::string WideToUtf8(std::wstring_view ws) {
     std::string out;
     out.reserve(ws.size());
@@ -331,7 +321,7 @@ bool IsPathExcludedAgainstList(
     return false;
 }
 
-} // namespace
+}
 
 uint64_t HashVfsPath(std::string_view rel_path) noexcept {
     return HashNormalizedVfsUtf8(rel_path);
@@ -652,7 +642,6 @@ VfsLookupResult VfsDirectoryIndex::query_unlocked(
         return VfsLookupResult::BypassDynamic;
     }
 
-    // Empty normalized path represents the indexed root directory itself.
     NormalizedVfsPathCursor probe(rel_path);
     if (probe.next() < 0) {
         out = VfsEntryMeta{0u, 0u, 0u, true};
@@ -858,4 +847,4 @@ void VfsDirectoryIndex::reset_query_stats() noexcept {
     invalidations_.store(0u, std::memory_order_relaxed);
 }
 
-} // namespace ckit::vfs
+}

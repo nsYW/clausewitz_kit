@@ -1,5 +1,4 @@
 #pragma once
-// 64-byte aligned epoch-stamped dense read snapshot (single-writer, quiescent concurrent reads).
 
 #include <atomic>
 #include <cstddef>
@@ -78,7 +77,7 @@ struct DefaultSnapshotEqual {
     }
 };
 
-} // namespace detail
+}
 
 struct EpochReadSnapshotStats {
     uint64_t rebuilds          = 0u;
@@ -87,8 +86,6 @@ struct EpochReadSnapshotStats {
     uint64_t verify_mismatches = 0u;
 };
 
-// Concurrency: bump_epoch() is lock-free from any writer; rebuild()/clear()/reserve()
-// require a single writer during quiescent read phases; reads synchronize via built_epoch_.
 template <typename T>
 class alignas(64) EpochReadSnapshot {
     static_assert(std::is_default_constructible_v<T>,
@@ -108,7 +105,6 @@ public:
     void bump_epoch() noexcept {
         uint64_t next = epoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         if (next == 0u) [[unlikely]] {
-            // Skip sentinel epoch 0 on wraparound.
             epoch_.fetch_add(1u, std::memory_order_acq_rel);
         }
         stats_invalidations_.fetch_add(1u, std::memory_order_relaxed);
@@ -118,7 +114,7 @@ public:
         bump_epoch();
     }
 
-    // Clears built_epoch_ before mutating data_ so exceptions leave the snapshot stale.
+    // Clear built_epoch_ before mutating data_ so exceptions leave the snapshot stale.
     template <typename FillFn>
     void rebuild(size_t count, FillFn&& fn) {
         built_epoch_.store(0u, std::memory_order_release);
@@ -200,7 +196,6 @@ public:
         return &data_[idx];
     }
 
-    // Returns false without incrementing verify_mismatches if epoch_ advances during ref_fn().
     template <typename RefFn, typename EqFn = detail::DefaultSnapshotEqual<T>>
     [[nodiscard]] bool verify_against(size_t idx, RefFn&& ref_fn, EqFn&& eq = EqFn{}) const {
         stats_verify_checks_.fetch_add(1u, std::memory_order_relaxed);
@@ -282,4 +277,4 @@ private:
     mutable std::atomic<uint64_t> stats_verify_mismatches_{0u};
 };
 
-} // namespace ckit
+}

@@ -14,8 +14,8 @@ namespace ckit::zng {
 
 namespace {
 
-constexpr uint64_t kBridgeMagic1 = 0x5A4E474252494447ULL; // "ZNGBRIDG"
-constexpr uint64_t kBridgeMagic2 = 0xA5B1B8BDADB6BB88ULL; // ~kBridgeMagic1 ^ 0xFF
+constexpr uint64_t kBridgeMagic1 = 0x5A4E474252494447ULL;
+constexpr uint64_t kBridgeMagic2 = 0xA5B1B8BDADB6BB88ULL;
 
 struct ZngBridgeState {
     uint64_t   magic1     = kBridgeMagic1;
@@ -89,7 +89,7 @@ bool g_adler32_active = false;
 std::atomic<uint64_t> g_deflate_inits{0};
 std::atomic<uint64_t> g_inflate_inits{0};
 
-} // namespace
+}
 
 int BridgeDeflateInit2(LegacyZStream* strm, int level, int method, int windowBits,
                        int memLevel, int strategy, const char* version, int stream_size) {
@@ -256,8 +256,7 @@ uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs, const ZlibBr
         return true;
     };
 
-    // Deflate group: install deflate/end/reset BEFORE deflateInit2 so any newly created
-    // ZngBridgeState is guaranteed to be handled by BridgeDeflate & BridgeDeflateEnd!
+    // Install deflate/end/reset BEFORE deflateInit2 so any new ZngBridgeState is guaranteed to be handled.
     if (cfg.enable_deflate && addrs.deflate_init2 && addrs.deflate && addrs.deflate_end) {
         const bool ok_def   = hook_one("zlib!deflate",      addrs.deflate,       reinterpret_cast<void*>(&BridgeDeflate),      reinterpret_cast<void**>(&g_orig_deflate));
         const bool ok_end   = hook_one("zlib!deflateEnd",   addrs.deflate_end,   reinterpret_cast<void*>(&BridgeDeflateEnd),   reinterpret_cast<void**>(&g_orig_deflate_end));
@@ -271,8 +270,7 @@ uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs, const ZlibBr
         }
     }
 
-    // Install inflate/end/reset BEFORE inflateInit* so newly allocated ZngBridgeState* is always handled.
-    // If cfg.require_inflate_reset is set, block inflate unless inflate_reset is hooked.
+    // Install inflate/end/reset BEFORE inflateInit* so any new ZngBridgeState* is always handled.
     const bool has_any_inflate_init = (addrs.inflate_init2 != 0u) || (addrs.inflate_init != 0u);
     const bool inflate_reset_allowed = (!cfg.require_inflate_reset) || (addrs.inflate_reset != 0u);
     if (cfg.enable_inflate && has_any_inflate_init && addrs.inflate && addrs.inflate_end && inflate_reset_allowed) {
@@ -367,4 +365,4 @@ ZlibBridgeStats GetZlibBridgeStats() noexcept {
     return s;
 }
 
-} // namespace ckit::zng
+}

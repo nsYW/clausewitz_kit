@@ -46,8 +46,6 @@ bool SavePipelineBridge::commit_payload_zip(
     req.on_complete = std::move(on_complete);
 
     if (!compress_zip && !on_buffer_ready && !target_path.empty()) {
-        // Stream shards directly in AsyncCommitSpool via payload.for_each_chunk()
-        // with zero 2x RAM flatten copy.
         last_zip_bytes_.store(static_cast<uint64_t>(req.payload.total_bytes()),
                               std::memory_order_relaxed);
     } else {
@@ -124,4 +122,4 @@ bool SavePipelineBridge::is_worker_running() const noexcept {
     return spool_.is_worker_running();
 }
 
-} // namespace ckit::save
+}

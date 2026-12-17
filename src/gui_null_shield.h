@@ -1,5 +1,4 @@
 #pragma once
-// Null-safe, re-entrant CGui::CleanupDeletedGuiObjects compaction helper.
 
 #include <atomic>
 #include <cstddef>
@@ -8,19 +7,19 @@
 namespace ckit::gui {
 
 struct GuiCleanupLayout {
-    size_t   off_list1_ptr;     // e.g. 0x100
-    size_t   off_list1_cnt;     // e.g. 0x10C
-    size_t   off_list2_ptr;     // e.g. 0xE8
-    size_t   off_list2_cnt;     // e.g. 0xF4
-    size_t   off_post_sub;      // e.g. 0xB8
-    size_t   off_busy_flag;     // e.g. 0x161 (16-bit {busy, dirty})
-    size_t   off_dirty_flag;    // e.g. 0x162
-    size_t   off_widget_flags;  // e.g. 0x75
-    uint8_t  widget_del_mask;   // e.g. 0x04
-    size_t   widget_dtor_slot;  // e.g. 7 (0x38 / 8)
+    size_t   off_list1_ptr;
+    size_t   off_list1_cnt;
+    size_t   off_list2_ptr;
+    size_t   off_list2_cnt;
+    size_t   off_post_sub;
+    size_t   off_busy_flag;
+    size_t   off_dirty_flag;
+    size_t   off_widget_flags;
+    uint8_t  widget_del_mask;
+    size_t   widget_dtor_slot;
 };
 
-// Re-reads list2 pointer/count every iteration so re-entrant widget dtors stay consistent.
+// Re-read list2 pointer/count each iteration so re-entrant widget dtors stay consistent.
 template <typename PostCleanupFn>
 inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
                                          const GuiCleanupLayout& lay,
@@ -72,7 +71,7 @@ inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
             continue;
         }
         if ((obj[lay.off_widget_flags] & lay.widget_del_mask) != 0u) {
-            // Clear slot before deleting dtor so any re-entrant inspection cannot observe a dangling pointer.
+            // Clear slot before calling dtor so re-entrant inspection cannot observe a dangling pointer.
             list2[i] = nullptr;
             const void* const* const vt = *reinterpret_cast<const void* const* const*>(obj);
             if (vt && vt[lay.widget_dtor_slot]) {
@@ -96,4 +95,4 @@ inline void CleanupDeletedGuiObjectsSafe(uint8_t* gui,
     gui[lay.off_busy_flag] = 0u;
 }
 
-} // namespace ckit::gui
+}

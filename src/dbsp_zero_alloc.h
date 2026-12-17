@@ -22,7 +22,6 @@ struct ZDelta {
     int32_t weight = 0;
 };
 
-// Fixed-capacity bump log with fail-closed overflow latch (zero heap allocations).
 template <typename DeltaT, uint32_t kCapacity = 16384u>
 class TlsDeltaBumpLog {
 public:
@@ -48,8 +47,6 @@ public:
     [[nodiscard]] DeltaT*  Data() noexcept { return buf_; }
     [[nodiscard]] const DeltaT* Data() const noexcept { return buf_; }
 
-    // Canonical deterministic consolidation: sorts by (key, val), sums weights, drops weight==0.
-    // Guarantees identical output regardless of worker thread arrival order.
     uint32_t ConsolidateInPlace() noexcept {
         if (count_ == 0u) return 0u;
         if (count_ > 1u) {
@@ -84,7 +81,6 @@ private:
     DeltaT   buf_[kCapacity]{};
 };
 
-// Zero-allocation pre-indexed Z-Set trace: open-addressed key buckets + intrusive same-key chains + O(1) freelist.
 template <typename JoinK, typename ValT, uint32_t kBuckets = 4096u, uint32_t kMaxNodes = 16384u>
 class FlatIndexedZSet {
     static_assert((kBuckets & (kBuckets - 1u)) == 0u, "kBuckets must be power of two");
@@ -117,7 +113,6 @@ public:
     [[nodiscard]] uint32_t LiveCount() const noexcept { return live_nodes_; }
     [[nodiscard]] bool     Overflowed() const noexcept { return overflowed_; }
 
-    // Apply signed multiplicity delta to (key, val). Deletes node and recycles to freelist if weight -> 0.
     bool ApplyDelta(const JoinK& key, const ValT& val, int32_t delta_w) noexcept {
         if (delta_w == 0) return true;
         const uint32_t b = BucketOf(key);
@@ -192,9 +187,6 @@ private:
     bool     overflowed_ = false;
 };
 
-// Exact 2-term bilinear incremental equijoin:
-//   d(A |><| B) = (dA |><| B_old) + (A_new |><| dB)
-// Strictly O(|dA|*deg(B) + |dB|*deg(A)), zero heap allocations, eliminates dA|><|dB double-counting.
 template <typename JoinK, typename ValA, typename ValB,
           uint32_t kBucketsA, uint32_t kNodesA,
           uint32_t kBucketsB, uint32_t kNodesB,
@@ -230,7 +222,6 @@ inline bool DbspBilinearJoinZeroAlloc(
     return true;
 }
 
-// Fail-closed guard for closed-source engine containers: detects unhooked black-box mutations.
 struct ClosedSourceIvmGuard {
     uintptr_t data_ptr     = 0u;
     uint32_t  elem_count   = 0u;
@@ -266,8 +257,6 @@ struct ClosedSourceIvmGuard {
     }
 };
 
-// Incremental 3-plane boolean matrix intersection (Eligible = Plane0 & Plane1 & Plane2).
-// Designed for HOI4 TradeEligibleScan (C <= 1024): 512 KB total, O(1) bit update, TZCNT sparse scan.
 template <uint32_t kMaxN = 1024u>
 class DbspBitMatrix3And {
     static_assert((kMaxN % 64u) == 0u, "kMaxN must be multiple of 64");
@@ -321,4 +310,4 @@ private:
     uint64_t out_[kMaxN][kWordsPerRow]{};
 };
 
-} // namespace ckit::dbsp
+}

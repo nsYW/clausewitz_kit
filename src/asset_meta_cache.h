@@ -1,5 +1,4 @@
 #pragma once
-// Persistent cold-startup asset metadata cache & load-order localisation override deduplicator.
 
 #include <atomic>
 #include <cstddef>
@@ -52,14 +51,12 @@ struct AssetMetaCacheStats {
     bool     dirty           = false;
 };
 
-// FNV-1a 64-bit path hash (normalizes '\' -> '/' and ASCII lowercase).
 [[nodiscard]] uint64_t HashAssetPath(std::string_view path) noexcept;
 [[nodiscard]] uint64_t HashAssetPath(std::wstring_view path) noexcept;
 
-// Disk-backed metadata cache keyed by (path_hash, file_size, mtime_100ns); protected by SRWLOCK.
 class AssetMetaCache {
 public:
-    static constexpr uint32_t kFileMagic     = 0x43544D41u; // "AMTC"
+    static constexpr uint32_t kFileMagic     = 0x43544D41u;
     static constexpr uint32_t kSchemaVersion = 1u;
 
     AssetMetaCache() noexcept;
@@ -89,7 +86,6 @@ public:
     bool load_from_file(const std::wstring& path);
     bool load_from_file(std::string_view path);
 
-    // Atomic persist via sibling temp file + FlushFileBuffers + MoveFileExW(WRITE_THROUGH).
     bool save_to_file(const std::wstring& path);
     bool save_to_file(std::string_view path);
 
@@ -113,7 +109,6 @@ private:
     uint64_t                                  mutation_gen_ = 0u;
 };
 
-// Load-order localisation override deduplicator: higher load_order wins; ties break by greater physical_path.
 struct LocCandidate {
     std::string logical_key;
     std::string physical_path;
@@ -140,7 +135,6 @@ public:
 
     [[nodiscard]] LocWinningSet finalize_winning_set() const;
 
-    // Returns true if (logical_key, physical_path) wins or logical_key was never registered (fail-open).
     [[nodiscard]] bool should_parse(std::string_view logical_key,
                                     std::string_view physical_path) const noexcept;
 
@@ -169,7 +163,7 @@ private:
     uint64_t duplicate_count_skipped_ = 0u;
 };
 
-} // namespace ckit::asset
+}
 
 namespace ckit {
 using asset::AssetMetaKind;
@@ -181,4 +175,4 @@ using asset::HashAssetPath;
 using asset::LocCandidate;
 using asset::LocWinningSet;
 using asset::LocDedupIndex;
-} // namespace ckit
+}

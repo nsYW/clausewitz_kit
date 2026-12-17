@@ -1,5 +1,4 @@
 #pragma once
-// Parallel deferred file-checksum pipeline with strict ascending seq_index reduction.
 
 #include <atomic>
 #include <cstddef>
@@ -11,7 +10,7 @@
 
 namespace eng::par {
 class DeterministicPool;
-} // namespace eng::par
+}
 
 namespace ckit::checksum {
 
@@ -24,7 +23,6 @@ struct DeferredChecksumStats {
     bool     cancelled       = false;
 };
 
-// Worker hash callback: writes <= 32 bytes to out_digest and sets out_digest_len in [1..32].
 using HashChunkFn = std::function<bool(
     uint32_t       seq_index,
     const uint8_t* data,
@@ -53,13 +51,11 @@ public:
 
     bool enqueue_buffer(uint32_t seq_index, std::vector<uint8_t> bytes);
 
-    // Sorts items by ascending seq_index and launches parallel hashing; returns false if busy.
     bool start_async(
         HashChunkFn                  per_file_hash_fn,
         uint32_t                     max_threads = 0u,
         eng::par::DeterministicPool* pool        = nullptr);
 
-    // Joins workers and invokes reduce_fn in ascending seq_index order; true iff all succeeded.
     bool finalize_ordered(ReduceFn reduce_fn);
 
     void cancel_and_join() noexcept;
@@ -120,11 +116,11 @@ private:
     std::atomic<uint64_t> total_bytes_{0u};
 };
 
-} // namespace ckit::checksum
+}
 
 namespace ckit {
 using checksum::DeferredChecksumStats;
 using checksum::HashChunkFn;
 using checksum::ReduceFn;
 using checksum::DeferredChecksumPipeline;
-} // namespace ckit
+}

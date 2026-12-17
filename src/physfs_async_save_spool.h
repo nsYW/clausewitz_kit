@@ -46,8 +46,6 @@ struct PhysfsAsyncSaveSpoolStats {
     uint64_t last_disk_commit_us = 0u;
 };
 
-// Shared PhysFS asynchronous RAM-spool + atomic background disk commit engine.
-// Backed by eng::save::AsyncCommitSpool + eng::save::InstallProcessExitFlushBarrier.
 class PhysfsAsyncSaveSpool {
 public:
     explicit PhysfsAsyncSaveSpool(size_t max_queue_depth = 8u) noexcept;
@@ -56,10 +54,8 @@ public:
     PhysfsAsyncSaveSpool(const PhysfsAsyncSaveSpool&) = delete;
     PhysfsAsyncSaveSpool& operator=(const PhysfsAsyncSaveSpool&) = delete;
 
-    // Installs PhysFS export hooks + optional Win32 MoveFileExW/DeleteFileW/ExitProcess IAT barriers.
     bool InstallHooks(uintptr_t host_base, const PhysfsAsyncSaveSpoolConfig& cfg);
 
-    // Synchronous barrier draining all queued/in-flight async save commits.
     void FlushBarrier() noexcept;
     bool FlushBarrierTimeout(uint32_t timeout_ms) noexcept;
 
@@ -72,7 +68,6 @@ public:
         return pending_commits_.load(std::memory_order_acquire) != 0u;
     }
 
-    // Direct handle operations (also usable standalone for unit testing without hooking a live host).
     void ConfigureLimits(size_t max_spool_bytes, size_t initial_reserve_bytes) noexcept;
     void* OpenSpoolHandle(const char* write_dir_utf8, const char* rel_fname_utf8);
     [[nodiscard]] bool IsSpoolHandle(const void* handle) const noexcept;
@@ -87,7 +82,6 @@ public:
     int64_t FileLengthHandle(void* handle) const noexcept;
     int     CloseSpoolHandle(void* handle);
 
-    // Single-lock lookup + operation helpers (used by detours to avoid double-lookup and handle UAF).
     bool TryWriteBytes(void* handle, const void* buf, uint64_t len, int64_t& out_ret);
     bool TryWriteObjects(void* handle, const void* buf, uint32_t obj_sz, uint32_t obj_cnt, int64_t& out_ret);
     bool TryFlushHandle(void* handle, int& out_ret) noexcept;
@@ -98,14 +92,12 @@ public:
     bool TryFileLengthHandle(void* handle, int64_t& out_ret) const noexcept;
     bool TryCloseSpoolHandle(void* handle, int& out_ret);
 
-    // UTF-8 write_dir + relative path -> normalized Win32 UTF-16 target path (rejects traversal/wildcards).
     static bool NormalizeUtf8SavePathW(const char* write_dir_utf8,
                                        const char* rel_fname_utf8,
                                        std::wstring& out_path);
     static bool ContainsSaveGamesAscii(const char* s) noexcept;
     static bool ContainsSaveGamesWide(const wchar_t* s) noexcept;
 
-    // Internal dispatch hooks (called from process-wide detours).
     bool ShouldSpoolPath(const char* fname) const noexcept;
     bool ShouldBarrierPath(const char* fname) const noexcept;
     bool ShouldBarrierWidePath(const wchar_t* wpath) const noexcept;
@@ -146,4 +138,4 @@ private:
     std::atomic<uint64_t> sync_fallbacks_{0u};
 };
 
-} // namespace ckit::save
+}

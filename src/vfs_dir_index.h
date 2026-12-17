@@ -1,5 +1,4 @@
 #pragma once
-// O(1) RAM directory-listing & negative-stat VFS index with dynamic-subtree bypass.
 
 #include <atomic>
 #include <cstddef>
@@ -43,11 +42,9 @@ struct VfsDirectoryIndexStats {
     bool     dirty              = false;
 };
 
-// FNV-1a 64-bit path hash with identical UTF-8/UTF-16 normalization ('\' -> '/', lowercase).
 [[nodiscard]] uint64_t HashVfsPath(std::string_view rel_path) noexcept;
 [[nodiscard]] uint64_t HashVfsPath(std::wstring_view rel_path) noexcept;
 
-// Later entries in root_dirs override earlier ones (matching base-game + mod load order).
 class VfsDirectoryIndex {
 public:
     VfsDirectoryIndex() noexcept;
@@ -62,10 +59,8 @@ public:
             L"save games", L"logs", L"dumps", L"crashes"
         });
 
-    // Marks index immutable for lock-free reads until invalidate_path()/mark_dirty()/clear().
     void freeze() noexcept;
 
-    // Excluded, unsafe/absolute, or invalidated paths return BypassDynamic.
     [[nodiscard]] VfsLookupResult query(std::string_view rel_path, VfsEntryMeta& out) const noexcept;
     [[nodiscard]] VfsLookupResult query(std::wstring_view rel_path, VfsEntryMeta& out) const;
 
@@ -148,7 +143,7 @@ private:
     alignas(64) std::atomic<uint64_t>         invalidations_{0u};
 };
 
-} // namespace ckit::vfs
+}
 
 namespace ckit {
 using vfs::VfsEntryMeta;
@@ -157,4 +152,4 @@ using vfs::VfsDirChild;
 using vfs::VfsDirectoryIndexStats;
 using vfs::HashVfsPath;
 using vfs::VfsDirectoryIndex;
-} // namespace ckit
+}

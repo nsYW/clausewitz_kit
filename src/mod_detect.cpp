@@ -568,7 +568,7 @@ std::wstring ResolveGameUserDir(const char* game_exe_dir, const wchar_t* docs_re
 
     if (!docs_rel_dir || !docs_rel_dir[0]) return {};
 
-    // Loader-lock safe Documents lookup: read Registry User Shell Folders (handles OneDrive/custom paths)
+    // Loader-lock-safe Documents lookup via Registry User Shell Folders (avoids SHGetKnownFolderPath).
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",

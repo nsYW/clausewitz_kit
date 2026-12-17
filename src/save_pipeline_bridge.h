@@ -1,5 +1,4 @@
 #pragma once
-// Unified sharded-parallel + zip + async/sync save pipeline bridge (SP/MP local async, hotjoin sync).
 
 #include "async_commit_spool.h"
 #include "parallel_save_arena.h"
@@ -34,8 +33,8 @@ enum class SaveContext : uint8_t {
 struct SaveZipOptions {
     std::string                   entry_name        = "gamestate";
     int                           compression_level = 3;
-    uint32_t                      serialize_threads = 0u; // 0 = auto
-    int                           compress_threads  = 0;  // 0 = auto
+    uint32_t                      serialize_threads = 0u;
+    int                           compress_threads  = 0;
     eng::save::ParallelSaveConfig arena_cfg{};
     eng::par::DeterministicPool*  pool              = nullptr;
     bool                          compress_zip      = true;
@@ -63,7 +62,6 @@ public:
     SavePipelineBridge(const SavePipelineBridge&) = delete;
     SavePipelineBridge& operator=(const SavePipelineBridge&) = delete;
 
-    // Serializes entities in deterministic sharded order, optionally zips, and commits via async/sync spool.
     template <typename SerializeFn>
     bool commit_sharded_zip(
         SaveContext           ctx,
@@ -118,7 +116,7 @@ private:
     eng::save::AsyncCommitSpool spool_;
 };
 
-} // namespace ckit::save
+}
 
 namespace ckit {
 using save::SaveContext;
@@ -126,4 +124,4 @@ using save::select_commit_mode;
 using save::SaveZipOptions;
 using save::SavePipelineTelemetry;
 using save::SavePipelineBridge;
-} // namespace ckit
+}

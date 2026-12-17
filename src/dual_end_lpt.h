@@ -1,6 +1,4 @@
 #pragma once
-// Lock-free dual-end P/E-core LPT & static shadow-steal ParallelFor dispatcher.
-// Guarantees exact-once execution of [0, N) without mutating engine arrays.
 
 #include <algorithm>
 #include <atomic>
@@ -20,8 +18,8 @@ class EwmaCostTable {
     static_assert((kTableCap & (kTableCap - 1u)) == 0u, "kTableCap must be power of two");
 
 public:
-    static constexpr uint32_t kDefaultSpeedQ8 = 256u; // 1.00x (P-core reference)
-    static constexpr uint32_t kDefaultECoreQ8 = 159u; // ~0.62x (E-core reference)
+    static constexpr uint32_t kDefaultSpeedQ8 = 256u;
+    static constexpr uint32_t kDefaultECoreQ8 = 159u;
 
     void Reset() noexcept {
         std::memset(keys_, 0, sizeof(keys_));
@@ -71,7 +69,6 @@ public:
         }
     }
 
-    // Speed-normalized Huber-EWMA + MAD update (outlier clamp [0.25*prev, 3.0*prev]).
     void Update(uintptr_t key, uint32_t sample, uint32_t core_speed_scale_q8 = kDefaultSpeedQ8) noexcept {
         if (key == 0u || sample == 0u) return;
         const uint32_t scale_q8 = (core_speed_scale_q8 != 0u) ? core_speed_scale_q8 : kDefaultSpeedQ8;
@@ -95,7 +92,6 @@ public:
                         ? static_cast<uint64_t>(norm_sample - prev)
                         : static_cast<uint64_t>(prev - norm_sample);
 
-                    // CompactCusumQ4 (2B/key): rejects 1-tick spikes, triggers bumpless reset on 3-tick regime shifts.
                     uint64_t scale = (static_cast<uint64_t>(mads_[pos]) * 5ULL) >> 2;
                     const uint64_t floor_scale = (static_cast<uint64_t>(prev) >> 3) | 1ULL;
                     if (scale < floor_scale) scale = floor_scale;
@@ -145,7 +141,6 @@ public:
             }
             pos = (pos + 1u) & kMask;
         }
-        // Probe window saturated: overwrite home slot so table never stalls.
         keys_[first_slot]  = key;
         vals_[first_slot]  = norm_sample;
         mads_[first_slot]  = 0u;
@@ -203,14 +198,13 @@ public:
         return static_worker_count_;
     }
 
-    // Single-threaded entry before dispatching workers; returns false on nested dispatch.
     bool BeginDispatch(uint32_t n,
                        uintptr_t capture_token,
                        const uintptr_t* item_keys) noexcept {
         if (n < kMinItems || n > kMaxItems || !item_keys) return false;
         bool expected = false;
         if (!active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            return false; // nested invocation falls back to vanilla
+            return false;
         }
 
         uint32_t out_of_order = 0u;
@@ -275,7 +269,6 @@ public:
         return true;
     }
 
-    // Single-threaded teardown after the join barrier completes.
     void EndDispatch() noexcept {
         ready_.store(false, std::memory_order_release);
         const uint32_t n = n_.load(std::memory_order_relaxed);
@@ -294,7 +287,6 @@ public:
                capture_token_.load(std::memory_order_relaxed) == capture_token;
     }
 
-    // Single-CAS dual-end pop over packed {tail:32, head:32}; returns -1 when exhausted.
     [[nodiscard]] int32_t PopSlot(bool from_tail) noexcept {
         if (active_mode_ == DispatchMode::StaticShadowSteal) {
             return PopForWorker(0u, from_tail, EffESpeedQ8());
@@ -349,7 +341,6 @@ public:
         }
     }
 
-    // GSS tail batch pop for E-cores: claims [out_first_slot, out_first_slot + out_count) in one CAS.
     [[nodiscard]] bool PopTailBatch(uint32_t& out_first_slot,
                                     uint32_t& out_count,
                                     uint32_t total_workers = 0u,
@@ -382,7 +373,6 @@ public:
 
             if (apply_makespan_guard) {
                 const uint64_t rem_work = prefix_cost_[tail] - prefix_cost_[head];
-                // Q8 table of round(256 / sqrt(batch_len)) for batch_len in [0..16] (P0-6 sqrt(k) tail scaling).
                 static constexpr uint16_t kInvSqrtQ8[17] = {
                     256u, 256u, 181u, 148u, 128u, 114u, 105u, 97u,
                     91u,  85u,  81u,  77u,  74u,  71u,  68u,  66u, 64u
@@ -546,13 +536,12 @@ private:
     static_assert(sizeof(SlotMetrics) == kSlotMetricsStride, "SlotMetrics must occupy its own 64B cache line");
 
     struct alignas(64) WorkerSlice {
-        std::atomic<uint64_t> bounds{0ULL}; // {tail:32, head:32} indexing static_order_[]
+        std::atomic<uint64_t> bounds{0ULL};
         uint32_t              is_e_core{0u};
         uint32_t              slice_begin{0u};
         uint32_t              slice_end{0u};
     };
 
-    // Vysochanskij-Petunin robust tail guard: kappa_0 * sigma_est = 2.50 * 1.25 * MAD = (25/8) * MAD (P0-6).
     [[nodiscard]] bool PassesMakespanGuard(uint64_t item_cost,
                                            uint64_t item_mad,
                                            uint64_t rem_work,
@@ -600,7 +589,6 @@ private:
         return rem;
     }
 
-    // Heterogeneous MULTIFIT (7-step FFD binary search seeded by LPT-ECT).
     void BuildStaticShadowPartition(uint32_t n) noexcept {
         const uint32_t num_p = std::min<uint32_t>(EffPCores(), kMaxStaticWorkers);
         const uint32_t num_e = std::min<uint32_t>(EffECores(), kMaxStaticWorkers - num_p);
@@ -742,4 +730,4 @@ private:
     EwmaCostTable<kEwmaCap>           ewma_{};
 };
 
-} // namespace ckit::sched
+}

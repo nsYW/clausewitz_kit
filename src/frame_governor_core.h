@@ -28,19 +28,18 @@ struct PacingTelemetry {
 };
 
 struct TickCadenceConfig {
-    double ema_alpha               = 0.25;   // 75/25 EMA smoothing (HOI4 & Stellaris)
-    double max_valid_period_ms     = 5000.0; // Ignore pause / menu gaps >= this
-    double fast_period_threshold_ms = 450.0; // Period threshold for Speed-5 detection (HOI4: ~170ms, Stellaris: 450ms)
-    double cpu_bound_work_ms       = 35.0;   // Late-game CPU-bound tick work threshold
-    double cpu_bound_gap_ratio     = 2.5;    // Max inter-tick sleep gap ratio vs work_ms
-    double cpu_bound_gap_bias_ms   = 80.0;   // Additive bias for CPU-bound gap check
-    double heavy_tick_work_ms      = 80.0;   // Protect Speed-5 state across heavy late-game ticks
-    int    fast_streak_activate    = 2;      // Consecutive fast ticks required to enter Speed-5
-    int    slow_streak_deactivate  = 3;      // Consecutive slow light ticks required to exit Speed-5
-    bool   use_ema_for_fast_check  = false;  // true: compare ema_period < threshold (HOI4); false: instant period (Stellaris)
+    double ema_alpha               = 0.25;
+    double max_valid_period_ms     = 5000.0;
+    double fast_period_threshold_ms = 450.0;
+    double cpu_bound_work_ms       = 35.0;
+    double cpu_bound_gap_ratio     = 2.5;
+    double cpu_bound_gap_bias_ms   = 80.0;
+    double heavy_tick_work_ms      = 80.0;
+    int    fast_streak_activate    = 2;
+    int    slow_streak_deactivate  = 3;
+    bool   use_ema_for_fast_check  = false;
 };
 
-// Lightweight header-only tick cadence & Speed-5 detector (matches HOI4 & Stellaris governors).
 class TickCadenceTracker {
 public:
     TickCadenceTracker() noexcept = default;
@@ -67,7 +66,6 @@ public:
         tick_count_    = 0u;
     }
 
-    // Records a completed simulation tick [start_ms, end_ms] and returns whether Speed-5 is active.
     bool OnTick(double start_ms, double end_ms) noexcept {
         ++tick_count_;
         const double work_ms = (end_ms > start_ms) ? (end_ms - start_ms) : 0.0;
@@ -187,7 +185,6 @@ public:
     void NotifyRenderCompletedAt(double now_ms) noexcept;
     void ResetRenderThrottle() noexcept;
 
-    // Cross-thread UI input heartbeat for decoupled sim threads (avoids thread-local GetQueueStatus).
     void NotifyUiInput() noexcept;
     bool HasRecentUiInput(uint64_t window_ms) const noexcept;
 
@@ -196,16 +193,12 @@ public:
     uint32_t GetInputIdleMs() const noexcept;
     bool IsProcessForeground(bool fallback_val) const noexcept;
 
-    // Cached foreground-window check (avoids calling GetForegroundWindow on every hot call).
     bool IsGameForegroundCached(double now_ms, double cache_ms = 100.0) noexcept;
 
-    // Zero-hook user-interactivity check: HasPendingUserInputMessage() || GetInputIdleMs() < grace_ms,
-    // automatically stamping NotifyCameraInput(now_ms) when interactive.
     bool IsUserInteractiveZeroHook(double now_ms,
                                    double grace_ms,
                                    bool require_foreground = true) noexcept;
 
-    // Convenience millisecond wrapper over notify_camera_input(uint64_t now_us).
     void NotifyCameraInput(double now_ms) noexcept;
 
     bool IsUserIdle(double now_ms, uint32_t grace_ms, bool instant_queue_check) noexcept;
@@ -219,15 +212,12 @@ public:
 
     bool ShouldSkipSpeed5Yield(double now_ms, bool force_flag, bool& out_nudge_render_clock) noexcept;
 
-    // Evaluates whether foreground visuals (Render / HUD updates) are within the coalescing window.
-    // Caller must verify game-specific invariants (Speed 5, unpaused, device ready, no modal/popup) first.
     bool ShouldSkipForegroundVisuals(double now_ms) const noexcept;
 
     bool ShouldSkipForegroundVisualsPure(double now_ms, uint32_t idle_ms, bool pending_input) const noexcept;
 
     const GovernorPolicy& Policy() const noexcept { return policy_; }
 
-    // Input-first pacing: keeps camera pan/zoom responsive on main thread.
     void notify_camera_input(uint64_t now_us) noexcept;
     [[nodiscard]] bool is_camera_interactive(uint64_t now_us, uint64_t hold_window_us = 250000ULL) const noexcept;
     [[nodiscard]] uint32_t recommended_present_interval_ms(

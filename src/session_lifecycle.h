@@ -6,8 +6,6 @@
 
 namespace ckit::lifecycle {
 
-// Zero-heap, Loader-Lock-safe session lifecycle bus separating ReadOnlyCache from WriteBackStore.
-// Even/odd read_epoch_ + bus lock prevent readers from observing half-cleared caches.
 template <size_t MaxCallbacks = 32u>
 class SessionLifecycleBus {
     static_assert(MaxCallbacks >= 1u, "MaxCallbacks must be >= 1");
@@ -23,33 +21,31 @@ public:
         return RegisterInto(wb_cbs_, wb_count_, cb);
     }
 
-    // Call before save load; brackets PollWorldPointer and flushes RO caches if switching live worlds.
     void NotifyWorldInitBegin(uintptr_t world_ptr) noexcept {
         AcquireBusLock();
         in_load_bracket_.store(true, std::memory_order_release);
         const uintptr_t prev = observed_world_.exchange(world_ptr, std::memory_order_acq_rel);
         if (prev != 0u && world_ptr != 0u && prev != world_ptr) {
-            read_epoch_.fetch_add(1u, std::memory_order_acq_rel); // odd: invalidating
+            read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
             InvokeCallbacks(ro_cbs_, ro_count_);
-            read_epoch_.fetch_add(1u, std::memory_order_acq_rel); // even: quiescent
+            read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         }
         ReleaseBusLock();
     }
 
-    // Call after save load; invalidates RO caches only (preserves dirty write-back stores).
     void NotifyPostSaveLoad(uintptr_t world_ptr = 0u) noexcept {
         AcquireBusLock();
         if (world_ptr != 0u) {
             observed_world_.store(world_ptr, std::memory_order_release);
         }
         in_load_bracket_.store(false, std::memory_order_release);
-        read_epoch_.fetch_add(1u, std::memory_order_acq_rel); // odd: invalidating
+        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         InvokeCallbacks(ro_cbs_, ro_count_);
-        read_epoch_.fetch_add(1u, std::memory_order_acq_rel); // even: quiescent
+        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         ReleaseBusLock();
     }
 
-    // Call before world teardown; clears observed_world_ (prevents heap-reuse ABA) and flushes WB + RO.
+    // Clear observed_world_ before teardown to prevent heap-reuse ABA.
     void NotifyPreWorldDestroy() noexcept {
         AcquireBusLock();
         in_load_bracket_.store(false, std::memory_order_release);
@@ -63,7 +59,6 @@ public:
         ReleaseBusLock();
     }
 
-    // Polls for in-process world pointer replacement; serializes racing threads under bus lock.
     bool PollWorldPointer(uintptr_t cur_world_ptr, uintptr_t* out_prev = nullptr) noexcept {
         if (cur_world_ptr == 0u) return false;
         const uintptr_t fast_prev = observed_world_.load(std::memory_order_acquire);
@@ -90,7 +85,6 @@ public:
         return true;
     }
 
-    // Monotonic even/odd epochs (even = quiescent, odd = invalidation in progress).
     [[nodiscard]] uint64_t read_epoch() const noexcept {
         return read_epoch_.load(std::memory_order_acquire);
     }
@@ -117,7 +111,7 @@ public:
         return (n < MaxCallbacks) ? n : MaxCallbacks;
     }
 
-    // Single-threaded test reset; bumps epochs monotonically instead of rewinding to avoid ABA.
+    // Bump epochs monotonically instead of rewinding to avoid ABA.
     void Reset() noexcept {
         AcquireBusLock();
         ro_count_.store(0u, std::memory_order_release);
@@ -153,7 +147,7 @@ private:
         for (size_t i = 0; i < cur && i < MaxCallbacks; ++i) {
             if (arr[i].load(std::memory_order_relaxed) == cb) {
                 ReleaseBusLock();
-                return true; // idempotent duplicate registration
+                return true;
             }
         }
         if (cur >= MaxCallbacks) {
@@ -184,8 +178,8 @@ private:
     std::atomic<size_t>     wb_count_{0u};
     std::atomic<uintptr_t>  observed_world_{0u};
     std::atomic<bool>       in_load_bracket_{false};
-    std::atomic<uint64_t>   read_epoch_{2u};      // even = quiescent
-    std::atomic<uint64_t>   writeback_epoch_{2u}; // even = quiescent
+    std::atomic<uint64_t>   read_epoch_{2u};
+    std::atomic<uint64_t>   writeback_epoch_{2u};
 };
 
 }

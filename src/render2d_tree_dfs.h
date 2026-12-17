@@ -1,5 +1,4 @@
 #pragma once
-// Iterative pre-order DFS for Clausewitz II CGraphics::Render2dTree (zero recursion, invisible-leaf skip).
 
 #include <xmmintrin.h>
 
@@ -48,7 +47,6 @@ inline __forceinline void Prefetch2dChildrenHead(uint8_t* const* kids, int32_t c
     }
 }
 
-// Tight transform + clip path for invisible containers (vis == 0, ccnt > 0).
 inline __forceinline void EvalInvisibleContainer2d(uint8_t* node,
                                                    const int32_t viewport_wh[2],
                                                    float in_x,
@@ -112,7 +110,6 @@ inline __forceinline void EvalInvisibleContainer2d(uint8_t* node,
     }
 }
 
-// Transform + clip + emit + hit-test path for visible nodes (vis != 0).
 inline __forceinline void EvalVisibleNode2d(uint8_t* node,
                                             uint8_t mode_flags,
                                             uint8_t b_gui_flag,
@@ -449,4 +446,4 @@ inline void Render2dTreeIterative(const uint8_t* gfx,
     out_leaf_skips += leaf_skips;
 }
 
-} // namespace ckit::gui
+}

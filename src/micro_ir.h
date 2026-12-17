@@ -16,8 +16,7 @@ constexpr uint32_t kChunkWords       = kChunkSize / 64;
 constexpr uint32_t kMaxChunks        = 256;
 constexpr uint32_t kMaxVarIds        = kMaxChunks * kChunkSize;
 
-// Single-writer (sim thread) present/dirty bitmaps: ZERO LOCK OR overhead on variable writes!
-// Non-sim UI localization reads (DetourLocResolve) sync values under flush_lock without clearing dirty[].
+// Single-writer bitmaps avoid LOCK OR; non-sim UI reads sync under flush_lock without clearing dirty[].
 struct alignas(64) VarChunk {
     int32_t  val[kChunkSize];
     uint64_t present[kChunkWords];
@@ -141,5 +140,4 @@ struct CompiledTrigger {
 };
 
 }
-
 

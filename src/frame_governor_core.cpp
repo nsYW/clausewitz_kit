@@ -10,9 +10,9 @@ namespace ckit::frame {
 
 namespace {
 constexpr uint64_t kNoRenderTsUs = ~0ULL;
-constexpr int64_t  kImcKiQ16     = 13107LL; // 0.20 * 65536 (exact pole at z = 0.80)
-constexpr int64_t  kImcKpQ16     = 91750LL; // 1.40 * 65536 (cancels alpha_f = 7/8 filter pole)
-} // namespace
+constexpr int64_t  kImcKiQ16     = 13107LL;
+constexpr int64_t  kImcKpQ16     = 91750LL;
+}
 
 uint32_t HdrQuantile95Decaying::MapBin(uint32_t x) noexcept {
     if (x < 32u) return x;
@@ -407,7 +407,6 @@ uint32_t GovernorCore::EvalMinJerkQ16(uint64_t dt_us, uint64_t ramp_dur_us) noex
     if (dt_us == 0ULL) {
         return 0u;
     }
-    // Flash-Hogan C^2 minimum-jerk quintic: w(s) = s^3 * (10 - 15*s + 6*s^2) in Q16.
     uint64_t s_q16 = 0ULL;
     if (dt_us < (1ULL << 48)) {
         s_q16 = (dt_us << 16) / ramp_dur_us;
@@ -445,7 +444,6 @@ void GovernorCore::RecordFrameRenderUs(uint64_t render_us) noexcept {
 
 void GovernorCore::RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noexcept {
     if (render_us == 0ULL) return;
-    // Clamp extreme single-frame stall spikes (e.g. shader compile / alt-tab) at 250ms.
     const uint64_t sample = (render_us > 250000ULL) ? 250000ULL : render_us;
 
     uint64_t prev = ewma_render_us_.load(std::memory_order_relaxed);
@@ -469,7 +467,6 @@ void GovernorCore::RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noex
     const uint64_t p95_est = hdr_render_p95_.EstimateUs();
     p95_render_us_.store(p95_est, std::memory_order_relaxed);
 
-    // Feedback-linearized IMC-PI (alpha_f=7/8, K_i=0.20, K_p=1.40, K_aw=0.5).
     const uint32_t duty_pct = ctrl_duty_pct_.load(std::memory_order_relaxed);
     const uint32_t eff_duty = (duty_pct >= 5u && duty_pct <= 80u) ? duty_pct : 20u;
     const uint32_t min_ms   = ctrl_min_ms_.load(std::memory_order_relaxed);
@@ -478,7 +475,6 @@ void GovernorCore::RecordFrameRenderUs(uint64_t now_us, uint64_t render_us) noex
 
     if (prev_ts != kNoRenderTsUs && stamped_ts > prev_ts) {
         const uint64_t raw_dt = stamped_ts - prev_ts;
-        // Ignore long pause / alt-tab gaps > 2s and freeze integrator while camera is interactive.
         if (raw_dt <= 2000000ULL && !is_camera_interactive(stamped_ts, hold_us)) {
             if (!imc_initialized_) {
                 imc_int_us_q16_  = static_cast<int64_t>(raw_dt) << 16;

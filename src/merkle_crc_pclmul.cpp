@@ -68,7 +68,7 @@ const FoldConstants& GetFoldConstants() noexcept {
     return kFoldConstants;
 }
 
-std::atomic<int> g_hw_caps{-1}; // -1=unprobed, 0=none, 1=sse42, 2=sse42+pclmul
+std::atomic<int> g_hw_caps{-1};
 
 int ProbeHwCaps() noexcept {
     int cached = g_hw_caps.load(std::memory_order_acquire);
@@ -85,7 +85,7 @@ int ProbeHwCaps() noexcept {
     return caps;
 }
 
-} // namespace
+}
 
 bool HasHardwareCrc32cPclmul() noexcept {
     return ProbeHwCaps() >= 2;
@@ -130,8 +130,6 @@ uint32_t Crc32cHardware(uint32_t init_crc, const void* data, size_t len) noexcep
 
     uint64_t crc = static_cast<uint64_t>(init_crc);
 
-    // 3-way parallel hardware CRC32C + PCLMULQDQ folding for large blocks (e.g. MT19937[624] = 2496 B).
-    // Exploits all 3 cycles of _mm_crc32_u64 latency -> 24 B/cycle throughput, 100% bit-exact with serial!
     if (caps >= 2 && len >= 3u * FoldConstants::kLaneBytes) {
         const auto& fk = GetFoldConstants();
         constexpr size_t kStride = FoldConstants::kLaneBytes;
@@ -154,7 +152,6 @@ uint32_t Crc32cHardware(uint32_t init_crc, const void* data, size_t len) noexcep
                 c1 = _mm_crc32_u64(c1, w1);
                 c2 = _mm_crc32_u64(c2, w2);
             }
-            // Fold c0 by 2*kStride zero bytes and c1 by 1*kStride zero bytes using PCLMULQDQ
             const __m128i prod0 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(static_cast<long long>(c0)), k2_vec, 0x00);
             const __m128i prod1 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(static_cast<long long>(c1)), k1_vec, 0x00);
             const uint64_t f0 = _mm_crc32_u64(0ULL, static_cast<uint64_t>(_mm_cvtsi128_si64(prod0)));
@@ -199,7 +196,6 @@ Hash128 HashCanonicalView128(uint32_t entity_id, const void* canonical_bytes, si
 
     const uint32_t crc_a = Crc32cAuto(seed_a, canonical_bytes, len);
 
-    // Channel B: break GF(2) linearity by hashing rotated 64-bit words + length salt.
     uint64_t acc_b = static_cast<uint64_t>(seed_b) | (static_cast<uint64_t>(len) << 32u);
     const auto* p = static_cast<const uint8_t*>(canonical_bytes);
     size_t rem = len;
@@ -222,4 +218,4 @@ Hash128 HashCanonicalView128(uint32_t entity_id, const void* canonical_bytes, si
     return Hash128{ lo, hi };
 }
 
-} // namespace ckit::oos
+}

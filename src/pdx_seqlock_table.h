@@ -1,5 +1,4 @@
 #pragma once
-// Zero-RMW SeqLock version counter for read-mostly tables (writers externally serialized).
 
 #include <atomic>
 #include <cstdint>
@@ -67,4 +66,4 @@ private:
     std::atomic<uint64_t> seq_{0u};
 };
 
-} // namespace ckit
+}

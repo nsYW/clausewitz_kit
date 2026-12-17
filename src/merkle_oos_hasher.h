@@ -1,11 +1,4 @@
 #pragma once
-// 4-Layer Hardware CRC32C + PCLMULQDQ Merkle OOS Locator (Book 23 Section 4.3).
-//   - Bit-exact across all x86-64 CPUs: runtime CPUID selects SSE4.2 CRC32C + PCLMULQDQ 3-way parallel
-//     folding (24 B/cycle), automatically falling back to bit-identical Slice-by-8 software CRC32C.
-//   - Dual-seed 128-bit leaf & internal hashes (Channel B rotates word by 17 bits; internal nodes use
-//     Mix64(L) ^ rotl64(Mix64(R), 29) to defeat GF(2) linearity and commutativity).
-//   - 4-Layer Tree: L0 Root (128b) -> L1[0..7] Subsystems -> L2[chunk64] dirty-bitset chunks -> L3[entity_id].
-//   - 64-Day ring buffer enables 6-step binary search to locate exact first divergence (Day, Subsys, EntityID).
 
 #include <cstddef>
 #include <cstdint>
@@ -34,13 +27,11 @@ enum class SubsysId : uint8_t {
     Count          = 8u
 };
 
-// Runtime-dispatched CRC32C (Castagnoli 0x82F63B78): SSE4.2 + PCLMULQDQ 3-way vs Slice-by-8 fallback.
 bool     HasHardwareCrc32cPclmul() noexcept;
 uint32_t Crc32cSoftSlice8(uint32_t init_crc, const void* data, size_t len) noexcept;
 uint32_t Crc32cHardware(uint32_t init_crc, const void* data, size_t len) noexcept;
 uint32_t Crc32cAuto(uint32_t init_crc, const void* data, size_t len) noexcept;
 
-// Non-linear 128-bit leaf hash (dual independent CRC32C channels + SplitMix64 finalizer).
 Hash128 HashCanonicalView128(uint32_t entity_id, const void* canonical_bytes, size_t len) noexcept;
 
 [[nodiscard]] inline uint64_t Mix64(uint64_t x) noexcept {
@@ -65,7 +56,6 @@ struct DayMerkleSnapshot {
     Hash128 subsys[8]{};
 };
 
-// Per-subsystem incremental L3->L2->L1 Merkle ledger (default 4096 entities = 64 L2 chunks of 64 entities).
 template <uint32_t kMaxEntities = 4096u>
 class SubsysMerkleTree {
     static_assert((kMaxEntities % 64u) == 0u, "kMaxEntities must be multiple of 64");
@@ -82,7 +72,6 @@ public:
         any_dirty_ = false;
     }
 
-    // Update a single entity leaf from its pointer-free canonical view; marks only its L2 chunk dirty.
     void UpdateEntity(uint32_t entity_id, const void* canonical_bytes, size_t len) noexcept {
         if (entity_id >= kMaxEntities) return;
         const Hash128 h = HashCanonicalView128(entity_id, canonical_bytes, len);
@@ -93,7 +82,6 @@ public:
         any_dirty_ = true;
     }
 
-    // Recompute only dirty L2 chunks, then roll up L1 root in O(dirty_chunks * 64 + kNumChunks).
     [[nodiscard]] Hash128 CommitAndGetRoot() noexcept {
         if (!any_dirty_) return root_;
         for (uint32_t w = 0u; w < kDirtyWords; ++w) {
@@ -132,7 +120,6 @@ public:
         return (entity_id < kMaxEntities) ? leaves_[entity_id] : Hash128{};
     }
 
-    // Drill-down diff against a peer tree: returns first diverging entity_id, or UINT32_MAX if identical.
     [[nodiscard]] uint32_t FindFirstDivergingEntity(const SubsysMerkleTree& peer) const noexcept {
         if (root_ == peer.root_) return 0xFFFFFFFFu;
         for (uint32_t c = 0u; c < kNumChunks; ++c) {
@@ -156,7 +143,6 @@ private:
     bool     any_dirty_ = false;
 };
 
-// Full 4-Layer OOS Locator with 64-Day Ring Buffer (< 1 MB total footprint).
 class MerkleOosLocator {
 public:
     static constexpr uint32_t kRingDays    = 64u;
@@ -190,8 +176,6 @@ public:
         return snap;
     }
 
-    // 6-step binary search across the 64-day ring to find the exact first day of divergence.
-    // Returns index into ring history (0 = oldest available), or -1 if all retained days match.
     [[nodiscard]] int32_t FindFirstDivergingDay(const MerkleOosLocator& peer,
                                                 int32_t& out_day,
                                                 SubsysId& out_subsys,
@@ -243,4 +227,4 @@ private:
     uint32_t                       ring_count_ = 0u;
 };
 
-} // namespace ckit::oos
+}

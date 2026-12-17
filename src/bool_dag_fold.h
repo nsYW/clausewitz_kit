@@ -293,7 +293,6 @@ struct BoolFoldCtx {
         return (eval_op == BoolOp::kOr) ? FoldResultKind::kConstFalse : FoldResultKind::kConstTrue;
     }
 
-    // Unwraps pure single-child chains (kNot, kWrapper, 1-child kAnd/kOr/kNor) within depth budget.
     void UnwrapNode(uint16_t& u, bool& neg, uint32_t& depth, uint64_t& active_mask) const noexcept {
         while (u < node_count && depth < max_unwrap_depth) {
             const BoolExprNode& n = nodes[u];
@@ -336,7 +335,6 @@ struct BoolFoldCtx {
             if (child_op == BoolOp::kNor && !child_neg) { out_sub_neg = true;  return true; }
             return false;
         }
-        // Both kOr and kNor accept nested OR / NOT(NOR) / NOT(AND) children directly.
         if (child_op == BoolOp::kOr  && !child_neg) { out_sub_neg = false; return true; }
         if (child_op == BoolOp::kNor &&  child_neg) { out_sub_neg = false; return true; }
         if (child_op == BoolOp::kAnd &&  child_neg) { out_sub_neg = true;  return true; }
@@ -384,7 +382,6 @@ struct BoolFoldCtx {
             return;
         }
 
-        // Empty pure combinator or wrapper folds to its identity constant.
         if (n.is_pure && n.child_count == 0u) {
             bool val = true;
             if (n.op == BoolOp::kOr) val = false;
@@ -395,7 +392,6 @@ struct BoolFoldCtx {
             return;
         }
 
-        // Flattenable pure nested operator within depth budget.
         bool sub_neg = false;
         if (n.is_pure && d < max_unwrap_depth && CanFlattenInto(target_op, n.op, neg, sub_neg)) {
             for (uint16_t i = 0u; i < n.child_count; ++i) {
@@ -405,7 +401,6 @@ struct BoolFoldCtx {
             return;
         }
 
-        // Non-flattenable sub-expression: recursively fold it to detect constant/single-item collapses.
         if (n.is_pure && d < max_unwrap_depth) {
             const FoldedBoolPlan sub = FoldNode(u, neg, d + 1u, amask);
             if (sub.overflowed) {
@@ -423,7 +418,6 @@ struct BoolFoldCtx {
                 PushItem(plan, sub.items[0]);
                 return;
             }
-            // If sub-expression simplified to a flattenable operator, splice its items in.
             bool splice_invert = false;
             bool can_splice    = false;
             if (target_op == BoolOp::kAnd) {
@@ -469,7 +463,6 @@ struct BoolFoldCtx {
     static void FinalizeShortCircuitAndDedup(FoldedBoolPlan& plan, bool short_circuited) noexcept {
         if (plan.overflowed) return;
 
-        // First apply short-circuit constant trimming while preserving preceding barriers.
         if (short_circuited) {
             int32_t last_barrier = -1;
             for (uint32_t i = 0u; i < plan.count; ++i) {
@@ -488,7 +481,6 @@ struct BoolFoldCtx {
             plan.force_short_circuit_tail = true;
         }
 
-        // Pure-segment deduplication (never crosses an impure barrier).
         uint32_t write_idx       = 0u;
         uint32_t seg_write_start = 0u;
         int32_t  last_barrier    = -1;
@@ -606,7 +598,6 @@ struct BoolFoldCtx {
             return plan;
         }
 
-        // Pure kNot with 0 or >1 children behaves as kNor; kWrapper with >1 behaves as kAnd.
         BoolOp op = n.op;
         if (op == BoolOp::kNot) op = BoolOp::kNor;
         else if (op == BoolOp::kWrapper) op = BoolOp::kAnd;
@@ -642,7 +633,7 @@ struct BoolFoldCtx {
     }
 };
 
-} // namespace detail
+}
 
 inline FoldedBoolPlan FlattenAndFoldBoolExpr(const BoolExprNode* nodes,
                                              uint32_t node_count,
@@ -802,7 +793,7 @@ inline bool EvaluateFoldedBoolPlan(const FoldedBoolPlan& plan,
     return EvaluateFoldedBoolPlan(plan, tree.nodes, tree.node_count, tree.edges, tree.edge_count, eval_leaf);
 }
 
-} // namespace ckit::jit
+}
 
 namespace ckit {
 using jit::BoolOp;
@@ -815,4 +806,4 @@ using jit::FoldedBoolPlan;
 using jit::FlattenAndFoldBoolExpr;
 using jit::EvaluateBoolExprTree;
 using jit::EvaluateFoldedBoolPlan;
-} // namespace ckit
+}

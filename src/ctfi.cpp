@@ -349,7 +349,7 @@ bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
     return out.entry_count >= cfg.min_entries;
 }
 
-} // namespace
+}
 
 bool DiscoverStaticTokenTable(const sig_engine::PeView& pe,
                               StaticTokenTable& out,

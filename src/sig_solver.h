@@ -45,10 +45,10 @@ struct IatThunkDesc {
     const char* fn            = nullptr;
     uint8_t     ord           = 0;
     uint8_t     exp_cnt       = 0;
-    uint8_t     use_insn      = 0; // 0 = fn_begin, 1 = insn_rva, 2 = thunk_rva
-    uint8_t     require_pause = 0; // 1 = require F3 90 PAUSE inside caller function
-    uint32_t    max_fn_size   = 0; // 0 = no limit
-    uint32_t    require_imm32 = 0; // 0 = no filter
+    uint8_t     use_insn      = 0;
+    uint8_t     require_pause = 0;
+    uint32_t    max_fn_size   = 0;
+    uint32_t    require_imm32 = 0;
 };
 
 struct VtableSiblingDesc {
@@ -65,15 +65,15 @@ struct VtableSiblingDesc {
 struct AffineOffsetDesc {
     uint16_t off_id             = kNoId;
     uint16_t parent_fn          = kNoId;
-    uint16_t site_sym_id        = kNoId;   // if != kNoId, target_insn_rva = sym_rvas[site_sym_id] + delta
-    uint32_t blob_off           = 0;       // scoped AOB fallback when site_sym_id == kNoId
+    uint16_t site_sym_id        = kNoId;
+    uint32_t blob_off           = 0;
     uint16_t len                = 0;
     uint8_t  delta              = 0;
-    uint8_t  root_arg_reg       = 1;       // 1 = RCX, 2 = RDX, 8 = R8, 9 = R9
-    uint8_t  expected_derefs    = 0;       // 0, 1, or 2
-    uint8_t  offset_level       = 0xFFu;   // 0..2, or 0xFF = use result.deref_lvl
-    uint8_t  expected_access_sz = 0;       // 0 = any, or 1/2/4/8
-    uint8_t  require_write      = 2;       // 0 = read, 1 = write, 2 = either
+    uint8_t  root_arg_reg       = 1;
+    uint8_t  expected_derefs    = 0;
+    uint8_t  offset_level       = 0xFFu;
+    uint8_t  expected_access_sz = 0;
+    uint8_t  require_write      = 2;
     uint32_t min_offset         = 0;
     uint32_t max_offset         = 0x10000u;
     uint32_t required_align     = 1;
@@ -88,8 +88,8 @@ struct ImmFilterDesc {
     uint32_t require_imm32_2 = 0;
     uint8_t  ord             = 0;
     uint8_t  exp_cnt         = 1;
-    uint8_t  use_insn        = 0; // 0 = fn_begin, 1 = insn_rva
-    uint8_t  dedup_fn        = 1; // 1 = keep first hit per fn_begin
+    uint8_t  use_insn        = 0;
+    uint8_t  dedup_fn        = 1;
 };
 
 struct SigTableView {
@@ -130,11 +130,10 @@ struct SigTableView {
     const RevPtrDesc*      rev_data_descs     = nullptr; size_t rev_data_count   = 0;
     const StructOffDesc*   struct_off_descs   = nullptr; size_t struct_off_count = 0;
 
-    // Appended /GR- extensions (kept at end for aggregate-init ABI compatibility):
+    // Append-only fields for aggregate-init ABI compatibility.
     const SuffixStrDesc*   suffix_str_descs   = nullptr; size_t suffix_str_count = 0;
     const RipXrefDesc*     late_rip_xref_descs = nullptr; size_t late_rip_xref_count = 0;
 
-    // Appended self-healing extensions (kept after late_rip_xref_count for aggregate-init ABI):
     const IatThunkDesc*      iat_thunk_descs  = nullptr; size_t iat_thunk_count  = 0;
     const VtableSiblingDesc* vtable_sib_descs = nullptr; size_t vtable_sib_count = 0;
     const AffineOffsetDesc*  affine_off_descs = nullptr; size_t affine_off_count = 0;

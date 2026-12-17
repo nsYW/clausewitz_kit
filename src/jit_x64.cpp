@@ -60,13 +60,12 @@ bool NeedsJccErratumPad() {
     return needs;
 }
 
-// W^X Dual-Mapped JIT Code Slab (backed by eng::mem::WxDualMap)
 struct JitSlab {
     eng::mem::WxDualMap mem{};
     uint8_t* rw_base   = nullptr;
     uint8_t* rx_base   = nullptr;
     size_t   cap       = 0;
-    size_t   hot_cap   = 0; // BOLT Dual-Zone W^X split: Hot [0, 3 MiB), Cold [3 MiB, 4 MiB)
+    size_t   hot_cap   = 0;
     size_t   used      = 0;
     size_t   cold_base = 0;
     size_t   cold_used = 0;
@@ -89,7 +88,7 @@ struct JitSlab {
 SRWLOCK g_code_lock = SRWLOCK_INIT;
 JitSlab* g_cur_slab = nullptr;
 std::vector<JitSlab*> g_all_slabs;
-constexpr size_t kCodeSlabBytes   = 4 * 1024 * 1024; // 4 MiB BOLT Dual-Zone W^X Slab (3 MiB Hot + 1 MiB Cold)
+constexpr size_t kCodeSlabBytes   = 4 * 1024 * 1024;
 constexpr size_t kHotZoneBytes    = 3 * 1024 * 1024;
 constexpr DWORD  kMaxFuncsPerSlab = 8192;
 
@@ -198,7 +197,7 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     slab->rx_base   = reg.rx_base;
     slab->wx_dual   = reg.wx_dual;
 
-    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in EmitPrologue()
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in EmitPrologue().
     UnwindInfoBlock uib{};
     uib.ver_flags = 1;
     uib.prolog_sz = 20;
@@ -215,7 +214,7 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     uib.codes[8] = MakeUnwindCode(5,  0, 3);
     uib.codes[9] = 0;
 
-    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileTriggerToX64()
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileTriggerToX64().
     UnwindInfoTrig uit{};
     uit.ver_flags = 1;
     uit.prolog_sz = 13;
@@ -232,7 +231,7 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     uil.code_cnt  = 0;
     uil.frame_reg = 0;
 
-    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileFormulaToX64()
+    // +4 offset for leading Intel CET ENDBR64 (F3 0F 1E FA) in CompileFormulaToX64().
     UnwindInfoFormula uif{};
     uif.ver_flags = 1;
     uif.prolog_sz = 14;
@@ -255,7 +254,7 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     memcpy(slab->rw_base + 64, &uif, sizeof(uif));
     slab->used = 96;
 
-    // Mirror UNWIND_INFO table at the head of Cold Zone so RtlVirtualUnwind resolves cold stubs cleanly.
+    // Mirror UNWIND_INFO at Cold Zone head so RtlVirtualUnwind resolves cold stubs.
     UnwindInfoBlock uib_cold = uib;
     uib_cold.prolog_sz = 0;
     for (uint16_t& code : uib_cold.codes) code = static_cast<uint16_t>(code & 0xFF00u);
@@ -392,8 +391,6 @@ void* CommitJitCode(const uint8_t* code_bytes,
     return rx_dst;
 }
 
-// BOLT True Dual-Zone W^X Commit: places hot body in Hot Zone [0, 3 MiB) and cold stubs in Cold Zone [3 MiB, 4 MiB)
-// on physically separate 4 KB pages / iTLB entries, patching cross-zone rel32 jumps & registering dual UNWIND tables.
 void* CommitJitCodeDualZone(const uint8_t* hot_bytes,
                             size_t hot_len,
                             const uint8_t* cold_bytes,
@@ -545,10 +542,9 @@ struct X64Asm {
     bool      overflowed       = false;
     uintptr_t rel32_slab_rx    = 0u;
 
-    // Optional loop-scoped multi-GPR promotion inside same_tbl_mode
     struct PromotedRegSlot {
         uint16_t var_id = 0u;
-        uint8_t  reg_id = 0u; // 9=r9d, 13=r13d, 14=r14d, 15=r15d
+        uint8_t  reg_id = 0u;
         bool     dirty  = false;
     };
     PromotedRegSlot promo_slots[4]{};
@@ -562,18 +558,15 @@ struct X64Asm {
     }
 
     void EmitMovEaxFromGpr32(uint8_t reg_id) {
-        // mov eax, r{8+k}d  -> 44 89 (C0 | k<<3)
         const uint8_t k = static_cast<uint8_t>(reg_id & 7u);
         B(0x44, 0x89, static_cast<uint8_t>(0xC0u | (k << 3u)));
     }
 
     void EmitMovGpr32FromEax(uint8_t reg_id) {
-        // mov r{8+k}d, eax  -> 41 89 (C0 | k)
         const uint8_t k = static_cast<uint8_t>(reg_id & 7u);
         B(0x41, 0x89, static_cast<uint8_t>(0xC0u | k));
     }
 
-    // Pending single-writer bitmap coalescing inside a basic block
     int32_t  dirty_ci = -1;
     uint64_t dirty_bits[kChunkWords]{};
     bool     block_wrote_any = false;
@@ -590,7 +583,7 @@ struct X64Asm {
     [[nodiscard]] bool CanUseRel32Call(uintptr_t target_va) const noexcept {
         if (rel32_slab_rx == 0u || target_va == 0u) return false;
         const int64_t diff = static_cast<int64_t>(target_va) - static_cast<int64_t>(rel32_slab_rx);
-        constexpr int64_t kSafeMargin = 0x7E000000LL; // +/- (2 GiB - 32 MiB) safe slab margin
+        constexpr int64_t kSafeMargin = 0x7E000000LL;
         return diff >= -kSafeMargin && diff <= kSafeMargin;
     }
 
@@ -624,7 +617,7 @@ struct X64Asm {
             if (mask == 0) continue;
             int32_t pres_off  = kOffPresent + static_cast<int32_t>(w * 8);
             int32_t dirty_off = kOffDirty   + static_cast<int32_t>(w * 8);
-            // Single-writer: NO 0xF0 LOCK prefix! Plain L1 store-forwarding OR!
+            // Single-writer: plain L1 OR without LOCK prefix.
             if (mask < 0x80000000ULL) {
                 B(0x49, 0x81, 0x8A); I32(pres_off);  I32(static_cast<int32_t>(mask));
                 B(0x49, 0x81, 0x8A); I32(dirty_off); I32(static_cast<int32_t>(mask));
@@ -692,8 +685,7 @@ struct X64Asm {
         cold[disp_off] = static_cast<uint8_t>(static_cast<int8_t>(diff));
     }
 
-    // Intel JCC Erratum (Skylake/Skylake-X/CoffeeLake/CometLake) 32-byte boundary mitigation:
-    // ensure a jump instruction of `insn_len` bytes never ends on or crosses a 32-byte boundary!
+    // Intel JCC Erratum (Skylake..Comet Lake): prevent branch from ending on or crossing a 32-byte boundary.
     void GuardJccBoundary(size_t insn_len) {
         if (!pad_jcc_erratum) return;
         size_t pos = code.size();
@@ -751,7 +743,7 @@ struct X64Asm {
     }
 
     void EmitPrologue() {
-        B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (Intel CET IBT landing pad)
+        B(0xF3, 0x0F, 0x1E, 0xFA);
         B(0x53);
         B(0x55);
         B(0x56);
@@ -875,8 +867,6 @@ struct X64Asm {
         Patch8(jz_ch);
     }
 
-    // Hot path: if r10 == null -> jump to cold alloc_chunk stub (never executed after warm-up!).
-    // Coalesces non-atomic present/dirty bit writes across consecutive ops in the same chunk!
     void EmitWriteVar(uint16_t var_id) {
         if (same_tbl_mode && promo_cnt > 0u) {
             const int32_t ps = FindPromotedSlot(var_id);
@@ -908,12 +898,12 @@ struct X64Asm {
             EmitHotJccToCold(0x84, cold_alloc);
             size_t hot_resume = code.size();
 
-            CB(0x89, 0x44, 0x24, 0x28); // mov [rsp+0x28], eax (preserves callee-saved ebp loop counter)
+            CB(0x89, 0x44, 0x24, 0x28);
             CB(0x4C, 0x89, 0xE1);
             CB(0xBA); CI32(ci);
             CB(0xFF, 0x53, static_cast<uint8_t>(kRtAllocChunk));
             CB(0x49, 0x89, 0xC2);
-            CB(0x8B, 0x44, 0x24, 0x28); // mov eax, [rsp+0x28]
+            CB(0x8B, 0x44, 0x24, 0x28);
             CB(0x4D, 0x85, 0xD2);
             size_t cold_jz_fail = ColdJcc8(0x74);
             EmitColdJmpToHot(hot_resume);
@@ -1032,39 +1022,36 @@ struct X64Asm {
         }
     }
 
-    // Additive 64-bit scaled fixed-point multiply helper (e.g. Jomini 1e5 = 100000).
-    // Inputs: rax = int64_t a, r9 = int64_t b (preserves rcx/rdx until after IMUL overflow check).
-    // Output: rax = trunc((a * b) / scale); on 64-bit product overflow, jumps to cold_ov_target if provided.
     bool EmitFixedMulScale(int64_t scale, bool has_cold_ov = false, size_t cold_ov_target = 0) {
         if (scale <= 0LL) return false;
-        B(0x49, 0x0F, 0xAF, 0xC1); // imul rax, r9
+        B(0x49, 0x0F, 0xAF, 0xC1);
         if (has_cold_ov) {
-            EmitHotJccToCold(0x80, cold_ov_target); // jo cold_ov_target
+            EmitHotJccToCold(0x80, cold_ov_target);
         }
         if (scale == 1LL) return true;
         const uint64_t uscale = static_cast<uint64_t>(scale);
         if ((uscale & (uscale - 1ULL)) == 0ULL) {
             unsigned long k = 0;
             _BitScanForward64(&k, uscale);
-            B(0x48, 0x99);                                   // cqo
-            B(0x48, 0xC1, 0xEA, static_cast<uint8_t>(64 - k)); // shr rdx, 64 - k
-            B(0x48, 0x01, 0xD0);                             // add rax, rdx
-            B(0x48, 0xC1, 0xF8, static_cast<uint8_t>(k));    // sar rax, k
+            B(0x48, 0x99);
+            B(0x48, 0xC1, 0xEA, static_cast<uint8_t>(64 - k));
+            B(0x48, 0x01, 0xD0);
+            B(0x48, 0xC1, 0xF8, static_cast<uint8_t>(k));
             return true;
         }
         const auto gm = ComputeSignedMagicPos(uscale);
         if (gm.magic == 0ULL) return false;
-        B(0x49, 0x89, 0xC0);                // mov r8, rax
-        B(0x48, 0xB9); U64(gm.magic);       // mov rcx, gm.magic
-        B(0x48, 0xF7, 0xE9);                // imul rcx (rdx:rax = rax * rcx)
+        B(0x49, 0x89, 0xC0);
+        B(0x48, 0xB9); U64(gm.magic);
+        B(0x48, 0xF7, 0xE9);
         if (gm.add_num) {
-            B(0x4C, 0x01, 0xC2);            // add rdx, r8
+            B(0x4C, 0x01, 0xC2);
         }
         if (gm.shift > 0u) {
-            B(0x48, 0xC1, 0xFA, gm.shift);  // sar rdx, gm.shift
+            B(0x48, 0xC1, 0xFA, gm.shift);
         }
-        B(0x49, 0xC1, 0xE8, 0x3F);          // shr r8, 63
-        B(0x4A, 0x8D, 0x04, 0x02);          // lea rax, [rdx + r8]
+        B(0x49, 0xC1, 0xE8, 0x3F);
+        B(0x4A, 0x8D, 0x04, 0x02);
         return true;
     }
 
@@ -1233,9 +1220,9 @@ struct X64Asm {
         B(0x4D, 0x89, 0xF8);
         B(0x4D, 0x89, 0xE1);
         if (same_tbl_mode) {
-            B(0x4C, 0x89, 0x64, 0x24, 0x20); // mov [rsp+0x20], r12 (same as rd_tbl; keeps r13 free)
+            B(0x4C, 0x89, 0x64, 0x24, 0x20);
         } else {
-            B(0x4C, 0x89, 0x6C, 0x24, 0x20); // mov [rsp+0x20], r13
+            B(0x4C, 0x89, 0x6C, 0x24, 0x20);
         }
         B(0xFF, 0x53, rt_off);
         InvalidateChunkCache();
@@ -1262,8 +1249,6 @@ struct X64Asm {
     }
 };
 
-// Basic-Block Mini-SSA Constant Folding & Algebraic Identity Optimizer (sound even when dst_tbl != rd_tbl!)
-// Preserves KnownVar values across read-only conditional branches (disabling dead-store kill of pre-branch defs).
 void OptimizeBlockMiniSsa(const MicroOp* in_ops, uint32_t count, const std::vector<uint8_t>& is_target,
                           std::vector<MicroOp>& out_ops, std::vector<uint8_t>& out_dead) {
     out_ops.assign(in_ops, in_ops + count);
@@ -1621,7 +1606,6 @@ void OptimizeBlockMiniSsa(const MicroOp* in_ops, uint32_t count, const std::vect
     }
 }
 
-// CFG-level forward constant/copy propagation & GVN (cross-var copy-prop/CSE enabled in same_tbl mode).
 void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                          bool same_tbl,
                          std::vector<MicroOp>& ops,
@@ -1645,7 +1629,6 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
         uint16_t holder = 0u;
     };
 
-    // Build basic blocks and predecessor graph for CFG-level constant intersection at join points.
     std::vector<uint32_t> bb_of(count, 0u);
     std::vector<uint32_t> bb_start;
     std::vector<uint32_t> bb_end;
@@ -1676,7 +1659,6 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
         }
     }
 
-    // Track per-block exit facts (small bounded table <= 32 vars per block).
     std::vector<std::vector<VarFact>> bb_out_facts(num_bb);
     std::vector<uint8_t>              bb_visited(num_bb, 0u);
     uint32_t next_vn = 1u;
@@ -1685,7 +1667,6 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
         std::vector<VarFact> facts;
         std::vector<ExprKey> exprs;
 
-        // Intersect facts from predecessors if all predecessors are forward-visited (no back-edge).
         if (!preds[b].empty()) {
             bool all_vis = true;
             for (uint32_t p : preds[b]) {
@@ -1940,7 +1921,6 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
                         const bool lhs_known_present = (lf_pre != nullptr && lf_pre->known_present);
                         const uint32_t lvn = get_or_alloc_vn(m.lhs_id);
                         const uint32_t rvn = get_or_alloc_vn(m.rhs_id);
-                        // Unconditional identity: FixedSub(x, x) == 0 for all int32_t including INT32_MIN.
                         if (m.op == MOP_SUB_VAR && lvn == rvn) {
                             m.op  = MOP_SET_IMM;
                             m.imm = 0;
@@ -2041,8 +2021,7 @@ void OptimizeBlockCfgGvn(const std::vector<uint8_t>& is_target,
     }
 }
 
-// Confluent interval-guarded bounded E-Graph optimizer (kMaxENodes=256, kMaxIters=4).
-// Enforces sum > INT32_MIN for legacy wrap parity and forbids unsound truncated mul/div reassociation.
+// Enforce sum > INT32_MIN for legacy wrap parity and forbid unsound truncated mul/div reassociation.
 void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
                                 bool same_tbl,
                                 std::vector<MicroOp>& ops,
@@ -2066,8 +2045,8 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
     };
     struct ENode {
         EKind    kind   = EKind::Const;
-        uint32_t a      = 0u; // child e-class, or var_id for VarInit, or uint32(imm) for Const
-        uint32_t b      = 0u; // child e-class (or 0 for unary)
+        uint32_t a      = 0u;
+        uint32_t b      = 0u;
         uint32_t eclass = 0u;
         bool     no_sat = false;
     };
@@ -2077,7 +2056,7 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
         int64_t  hi        = INT32_MAX;
         bool     has_const = false;
         int32_t  const_val = 0;
-        int32_t  init_var  = -1; // >= 0 if class represents initial VarInit(var_id)
+        int32_t  init_var  = -1;
     };
 
     auto is_pure_arith_op = [](uint8_t op) noexcept -> bool {
@@ -2123,7 +2102,6 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
             ++bb_end;
         }
 
-        // Build bounded E-Graph over straight-line arithmetic segment [bb_begin, bb_end).
         std::vector<ENode>  nodes;
         std::vector<EClass> classes;
         nodes.reserve(64u);
@@ -2214,7 +2192,7 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
         };
         auto get_read_ec = [&](uint16_t vid, bool from_rd) -> uint32_t {
             if (from_rd && !same_tbl) {
-                // Separate rd_tbl value: encode with high bit 0x10000 so it never aliases dst_tbl[vid].
+                // Separate rd_tbl value encoded with 0x10000 bit so it never aliases dst_tbl[vid].
                 return add_node(EKind::VarInit, 0x10000u | static_cast<uint32_t>(vid), 0u, false,
                                 INT32_MIN, INT32_MAX, false, 0, -1);
             }
@@ -2408,7 +2386,6 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
                         }
                     }
 
-                    // Legacy-safe Add/Sub imm coalescing (strictly sum > INT32_MIN) & interval-guarded cancellation.
                     if ((n.kind == EKind::Add || n.kind == EKind::Sub) && (a_const || b_const)) {
                         const uint32_t x_ec = (n.kind == EKind::Add && a_const) ? cb : ca;
                         const int64_t  d2   = (n.kind == EKind::Sub)
@@ -2544,7 +2521,6 @@ struct LoopPromoPlan {
     uint8_t  reg_ids[4]{};
 };
 
-// Detects clean inner counted loops eligible for multi-GPR promotion in same_tbl_mode.
 std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops,
                                                  const std::vector<uint8_t>& dead,
                                                  const std::vector<uint8_t>& is_target) {
@@ -2552,7 +2528,6 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
     const uint32_t count = static_cast<uint32_t>(ops.size());
     if (count < 3u) return plans;
 
-    // Determine which callee-saved GPRs are completely free across the entire block in same_tbl_mode.
     bool block_uses_scope = false;
     bool block_uses_arg3  = false;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -2591,9 +2566,9 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
 
     uint8_t avail_regs[4]{};
     uint32_t avail_cnt = 0u;
-    avail_regs[avail_cnt++] = 13u; // r13d is always free in same_tbl_mode (rd_tbl == dst_tbl == r12)
-    if (!block_uses_arg3)  avail_regs[avail_cnt++] = 15u; // r15d
-    if (!block_uses_scope) avail_regs[avail_cnt++] = 14u; // r14d
+    avail_regs[avail_cnt++] = 13u;
+    if (!block_uses_arg3)  avail_regs[avail_cnt++] = 15u;
+    if (!block_uses_scope) avail_regs[avail_cnt++] = 14u;
 
     uint32_t i = 0u;
     while (i < count) {
@@ -2634,7 +2609,6 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
             ++i;
             continue;
         }
-        // Require straight-line inner loop body (no internal branches skipping writes) for exact present/dirty parity.
         for (uint32_t k = head; k < end_ip; ++k) {
             if (!dead[k] && IsBranchMicroOp(ops[k].op, ops[k].flags)) {
                 valid_loop = false;
@@ -2649,14 +2623,12 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
                 }
             }
         }
-        // Ensure loop_head is not targeted by anything other than end_ip, and exit isn't jumped into weirdly.
         (void)is_target;
         if (!valid_loop) {
             ++i;
             continue;
         }
 
-        // Count variable accesses & writes inside [head, end_ip).
         struct VarFreq { uint16_t id; uint32_t refs; bool written; };
         std::vector<VarFreq> freqs;
         auto add_ref = [&](uint16_t vid, bool wr) {
@@ -2712,17 +2684,15 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
                 return a.id < b.id;
             });
 
-            // Count how many distinct variables are written in the loop.
             uint32_t written_vars = 0u;
             for (const auto& f : freqs) {
                 if (f.written) ++written_vars;
             }
-            // If all written vars fit in avail_cnt + 1, we can also use volatile r9d safely (0 alloc_chunk calls in loop!).
             uint8_t local_regs[4]{};
             uint32_t local_cap = avail_cnt;
             for (uint32_t r = 0u; r < avail_cnt; ++r) local_regs[r] = avail_regs[r];
             if (local_cap < 4u && written_vars <= local_cap + 1u && freqs.size() <= local_cap + 1u) {
-                local_regs[local_cap++] = 9u; // r9d
+                local_regs[local_cap++] = 9u;
             }
 
             const uint32_t promote_n = std::min<uint32_t>(static_cast<uint32_t>(freqs.size()), local_cap);
@@ -2751,7 +2721,6 @@ JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count, bool direct_nat
 
 JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_native_calls, BlockOptTier tier) {
     if (!ops || count == 0 || count > 65535u) return nullptr;
-    // Giant blocks (>16K ops) use O(N) MiniSsa linear pass to keep JIT compile time < 2 ms & low peak memory.
     if (count > 16384u && tier != BlockOptTier::MiniSsa) {
         tier = BlockOptTier::MiniSsa;
     }
@@ -2847,7 +2816,7 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
 
             auto flush_active_plan = [&]() {
                 if (!active_plan) return;
-                // Disable promotion first so EmitWriteVar writes back to VarChunk in memory!
+                // Disable promotion before EmitWriteVar so writes flush back to VarChunk in memory.
                 const uint32_t pcnt = a.promo_cnt;
                 X64Asm::PromotedRegSlot saved[4]{};
                 for (uint32_t k = 0u; k < pcnt; ++k) saved[k] = a.promo_slots[k];
@@ -2869,14 +2838,12 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
             };
 
             for (uint32_t i = 0; i < count; ++i) {
-                // If exiting an active promoted loop (at loop_end_ip + 1), land exit target here and flush GPRs.
                 if (active_plan && i == active_plan->loop_end_ip + 1u) {
                     flush_active_plan();
                     if (is_target[i]) a.InvalidateChunkCache();
                     op_offsets[i] = a.code.size();
                 } else {
                     if (const LoopPromoPlan* lp = find_plan_by_head(i)) {
-                        // Pre-header loads BEFORE loop_head label (so backedge jumps straight into promoted loop!).
                         a.FlushPendingDirtyBits();
                         a.promo_cnt = 0u;
                         for (uint32_t p = 0u; p < lp->var_cnt; ++p) {
@@ -2968,11 +2935,11 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
                             a.FlushPendingDirtyBits();
                             a.InvalidateChunkCache();
                             a.EmitReadVar(true, m.rhs_id);
-                            a.B(0x89, 0xC7);                         // mov edi, eax
-                            a.B(0x85, 0xFF);                         // test edi, edi
-                            a.B(0x0F, 0x85); size_t jnz_off = a.code.size(); a.I32(0); // jnz nonzero
+                            a.B(0x89, 0xC7);
+                            a.B(0x85, 0xFF);
+                            a.B(0x0F, 0x85); size_t jnz_off = a.code.size(); a.I32(0);
                             a.EmitCall5Helper(m.div_fallback_eff, static_cast<uint8_t>(kRtDivZero));
-                            a.B(0xE9); size_t jmp_done = a.code.size(); a.I32(0);      // jmp done
+                            a.B(0xE9); size_t jmp_done = a.code.size(); a.I32(0);
                             size_t nz_pos = a.code.size();
                             int32_t rel_nz = static_cast<int32_t>(nz_pos - (jnz_off + 4u));
                             std::memcpy(a.code.data() + jnz_off, &rel_nz, 4u);
@@ -3031,13 +2998,12 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
                         break;
 
                     case MOP_LOOP_INIT:
-                        // Promoted into already-saved callee-saved ebp (zero stack traffic).
-                        a.B(0xBD); a.I32(m.imm); // mov ebp, imm32
+                        a.B(0xBD); a.I32(m.imm);
                         break;
 
                     case MOP_LOOP_DEC_JNZ:
                         a.FlushPendingDirtyBits();
-                        a.B(0xFF, 0xCD); // dec ebp
+                        a.B(0xFF, 0xCD);
                         a.EmitJccIp(0x85, m.target_ip);
                         a.InvalidateChunkCache();
                         break;
@@ -3191,17 +3157,15 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
         a.EmitPrologue();
 
         if (use_same_tbl_fast_path) {
-            // Single-check dst_tbl == rd_tbl && dst_tbl != nullptr fast path:
-            // shares r10 chunk cache and live eax across reads & writes with zero rd_tbl null checks.
-            a.B(0x4D, 0x39, 0xEC); // cmp r12, r13
+            a.B(0x4D, 0x39, 0xEC);
             a.GuardJccBoundary(6);
-            a.B(0x0F, 0x85);       // jne rel32 slow_entry
+            a.B(0x0F, 0x85);
             const size_t jne_slow_disp = a.code.size();
             a.I32(0);
 
-            a.B(0x4D, 0x85, 0xE4); // test r12, r12
+            a.B(0x4D, 0x85, 0xE4);
             a.GuardJccBoundary(6);
-            a.B(0x0F, 0x84);       // jz rel32 slow_entry
+            a.B(0x0F, 0x84);
             const size_t jz_slow_disp = a.code.size();
             a.I32(0);
 
@@ -3263,7 +3227,7 @@ JitTrigFn CompileTriggerToX64(const MicroOp* ops, uint32_t count, bool direct_na
         a.code.reserve(count * 24 + 48);
         std::vector<size_t> op_offsets(count + 2, 0);
 
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (Intel CET IBT landing pad)
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
         a.B(0x53);
         a.B(0x41, 0x55);
         a.B(0x41, 0x56);
@@ -3420,24 +3384,22 @@ JitFixedMulI64Fn CompileFixedMulScaleI64(int64_t scale) {
     a.code.reserve(128);
     a.cold.reserve(64);
 
-    // Cold overflow path: rcx=a, rdx=b intact; tail-call FixedMulScaleSatI64Fallback(a, b, scale)
     const size_t cold_ov = a.cold.size();
-    a.CB(0x49, 0xB8); // mov r8, scale
+    a.CB(0x49, 0xB8);
     const uint64_t scale_u = static_cast<uint64_t>(scale);
     a.CI32(static_cast<int32_t>(scale_u & 0xFFFFFFFFULL));
     a.CI32(static_cast<int32_t>(scale_u >> 32));
-    a.CB(0x48, 0xB8); // mov rax, &FixedMulScaleSatI64Fallback
+    a.CB(0x48, 0xB8);
     const uint64_t fb_addr = reinterpret_cast<uint64_t>(&FixedMulScaleSatI64Fallback);
     a.CI32(static_cast<int32_t>(fb_addr & 0xFFFFFFFFULL));
     a.CI32(static_cast<int32_t>(fb_addr >> 32));
-    a.CB(0xFF, 0xE0); // jmp rax
+    a.CB(0xFF, 0xE0);
 
-    // Hot leaf function:
-    a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
-    a.B(0x48, 0x89, 0xC8);       // mov rax, rcx
-    a.B(0x49, 0x89, 0xD1);       // mov r9, rdx
+    a.B(0xF3, 0x0F, 0x1E, 0xFA);
+    a.B(0x48, 0x89, 0xC8);
+    a.B(0x49, 0x89, 0xD1);
     if (!a.EmitFixedMulScale(scale, true, cold_ov)) return nullptr;
-    a.B(0xC3);                   // ret
+    a.B(0xC3);
     if (a.overflowed) return nullptr;
 
     void* mem = CommitJitCodeDualZone(
@@ -3455,15 +3417,14 @@ JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
     if (desc.node_count > 128u) return nullptr;
     if (desc.node_count > 0u && !desc.nodes) return nullptr;
 
-    // Zero-node constant leaf: *out_val = base_val; return out_val;
     if (desc.node_count == 0u) {
         X64Asm a;
         a.code.reserve(32u);
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
-        a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(desc.base_val)); // mov rax, base_val
-        a.B(0x48, 0x89, 0x02);       // mov [rdx], rax
-        a.B(0x48, 0x89, 0xD0);       // mov rax, rdx
-        a.B(0xC3);                   // ret
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
+        a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(desc.base_val));
+        a.B(0x48, 0x89, 0x02);
+        a.B(0x48, 0x89, 0xD0);
+        a.B(0xC3);
         void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
         if (!mem) return nullptr;
         g_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
@@ -3500,54 +3461,51 @@ JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
             a.cold.reserve(static_cast<size_t>(desc.node_count) * 32u + 32u);
         }
 
-        // Prologue matching UnwindInfoFormula (14 bytes total, 16-byte stack aligned):
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (4)
-        a.B(0x53);                   // push rbx (5)
-        a.B(0x55);                   // push rbp (6)
-        a.B(0x56);                   // push rsi (7)
-        a.B(0x57);                   // push rdi (8)
-        a.B(0x41, 0x54);             // push r12 (10)
-        a.B(0x48, 0x83, 0xEC, 0x50); // sub rsp, 0x50 (14)
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
+        a.B(0x53);
+        a.B(0x55);
+        a.B(0x56);
+        a.B(0x57);
+        a.B(0x41, 0x54);
+        a.B(0x48, 0x83, 0xEC, 0x50);
 
-        a.B(0x48, 0x89, 0xD7);       // mov rdi, rdx (out_val)
-        a.B(0x4C, 0x89, 0xC5);       // mov rbp, r8  (scope_ctx)
-        a.B(0x49, 0xBC); a.U64(static_cast<uint64_t>(desc.base_val)); // mov r12, base_val
+        a.B(0x48, 0x89, 0xD7);
+        a.B(0x4C, 0x89, 0xC5);
+        a.B(0x49, 0xBC); a.U64(static_cast<uint64_t>(desc.base_val));
         if (need_magic_div) {
-            a.B(0x48, 0xBB); a.U64(0x29F16B11C6D1E109ULL); // mov rbx, signed /100000 magic
+            a.B(0x48, 0xBB); a.U64(0x29F16B11C6D1E109ULL);
         }
         if (need_eval_sv) {
-            a.B(0x48, 0xBE); a.U64(desc.eval_sv_fn);       // mov rsi, eval_sv_fn
+            a.B(0x48, 0xBE); a.U64(desc.eval_sv_fn);
         }
 
         if (desc.scope_guard_ctor != 0u) {
-            a.B(0x48, 0x8D, 0x4C, 0x24, 0x30); // lea rcx, [rsp+0x30]
-            a.B(0x48, 0x89, 0xEA);             // mov rdx, rbp
-            a.B(0x45, 0x31, 0xC0);             // xor r8d, r8d
+            a.B(0x48, 0x8D, 0x4C, 0x24, 0x30);
+            a.B(0x48, 0x89, 0xEA);
+            a.B(0x45, 0x31, 0xC0);
             a.EmitDirectCall(desc.scope_guard_ctor);
         }
 
         std::vector<size_t> early_exit_disp32s;
         early_exit_disp32s.reserve(desc.node_count);
 
-        // Multiplies rcx * r12 with JO overflow guard into cold exact 128-bit saturated fallback,
-        // then divides 64-bit product by 100000 via preloaded magic in rbx into r12.
         auto emit_mul_div_100k_rcx_r12 = [&]() {
             const size_t cold_ov = a.cold.size();
-            a.CB(0x4C, 0x89, 0xE2);                   // mov rdx, r12 (rcx still holds mul operand)
-            a.CB(0x49, 0xC7, 0xC0); a.CI32(100000);   // mov r8, 100000
+            a.CB(0x4C, 0x89, 0xE2);
+            a.CB(0x49, 0xC7, 0xC0); a.CI32(100000);
             a.EmitColdDirectCall(reinterpret_cast<uintptr_t>(&FixedMulScaleSatI64Fallback));
-            a.CB(0x49, 0x89, 0xC4);                   // mov r12, rax
+            a.CB(0x49, 0x89, 0xC4);
             const size_t fix_ov_ret = a.hc_fixups.size();
-            a.EmitColdJmpToHot(0u);                   // jmp hot_mul_done (patched below)
+            a.EmitColdJmpToHot(0u);
 
-            a.B(0x48, 0x89, 0xC8);       // mov rax, rcx
-            a.B(0x49, 0x0F, 0xAF, 0xC4); // imul rax, r12 (OF=1 on 64-bit signed overflow)
-            a.EmitHotJccToCold(0x80, cold_ov); // jo cold_ov
-            a.B(0x48, 0xF7, 0xEB);       // imul rbx (rdx:rax = rax * magic)
-            a.B(0x48, 0xC1, 0xFA, 0x0E); // sar rdx, 14
-            a.B(0x48, 0x89, 0xD0);       // mov rax, rdx
-            a.B(0x48, 0xC1, 0xE8, 0x3F); // shr rax, 63
-            a.B(0x4C, 0x8D, 0x24, 0x02); // lea r12, [rdx + rax]
+            a.B(0x48, 0x89, 0xC8);
+            a.B(0x49, 0x0F, 0xAF, 0xC4);
+            a.EmitHotJccToCold(0x80, cold_ov);
+            a.B(0x48, 0xF7, 0xEB);
+            a.B(0x48, 0xC1, 0xFA, 0x0E);
+            a.B(0x48, 0x89, 0xD0);
+            a.B(0x48, 0xC1, 0xE8, 0x3F);
+            a.B(0x4C, 0x8D, 0x24, 0x02);
             a.hc_fixups[fix_ov_ret].target_off = a.code.size();
         };
 
@@ -3557,62 +3515,60 @@ JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
             bool has_skip = false;
 
             if (n.trigger_fn != 0u) {
-                a.B(0x48, 0xB9); a.U64(n.node_ptr);   // mov rcx, node_ptr
-                a.B(0x48, 0x89, 0xEA);                // mov rdx, rbp
+                a.B(0x48, 0xB9); a.U64(n.node_ptr);
+                a.B(0x48, 0x89, 0xEA);
                 a.EmitDirectCall(n.trigger_fn);
-                a.B(0x84, 0xC0);                      // test al, al
+                a.B(0x84, 0xC0);
                 a.GuardJccBoundary(6);
-                a.B(0x0F, 0x84);                      // jz rel32 skip_node
+                a.B(0x0F, 0x84);
                 skip_disp32 = a.code.size();
                 a.I32(0);
                 has_skip = true;
             }
 
-            // Multiply step: acc = (mul * acc) / 100000
             if (n.mul_is_const) {
                 if (n.mul_const == 0LL) {
-                    a.B(0x45, 0x31, 0xE4); // xor r12d, r12d
+                    a.B(0x45, 0x31, 0xE4);
                 } else if (n.mul_const != 100000LL) {
-                    a.B(0x48, 0xB9); a.U64(static_cast<uint64_t>(n.mul_const)); // mov rcx, mul_const
+                    a.B(0x48, 0xB9); a.U64(static_cast<uint64_t>(n.mul_const));
                     emit_mul_div_100k_rcx_r12();
                 }
             } else {
-                a.B(0x48, 0xB9); a.U64(n.mul_sv_ptr);        // mov rcx, mul_sv_ptr
-                a.B(0x48, 0x8D, 0x54, 0x24, 0x28);           // lea rdx, [rsp+0x28]
-                a.B(0x49, 0x89, 0xE8);                       // mov r8, rbp
-                a.B(0x45, 0x31, 0xC9);                       // xor r9d, r9d
-                a.B(0xC6, 0x44, 0x24, 0x20, 0x00);           // mov byte ptr [rsp+0x20], 0
-                a.B(0xFF, 0xD6);                             // call rsi
-                a.B(0x48, 0x8B, 0x4C, 0x24, 0x28);           // mov rcx, [rsp+0x28]
+                a.B(0x48, 0xB9); a.U64(n.mul_sv_ptr);
+                a.B(0x48, 0x8D, 0x54, 0x24, 0x28);
+                a.B(0x49, 0x89, 0xE8);
+                a.B(0x45, 0x31, 0xC9);
+                a.B(0xC6, 0x44, 0x24, 0x20, 0x00);
+                a.B(0xFF, 0xD6);
+                a.B(0x48, 0x8B, 0x4C, 0x24, 0x28);
                 emit_mul_div_100k_rcx_r12();
             }
 
-            // Add step: acc += add; if (acc == 0) break;
             const bool is_last = (i + 1u == desc.node_count);
             if (n.add_is_const) {
                 if (n.add_const == 0LL) {
                     if (!is_last) {
-                        a.B(0x4D, 0x85, 0xE4); // test r12, r12
+                        a.B(0x4D, 0x85, 0xE4);
                     }
                 } else if (n.add_const >= -2147483648LL && n.add_const <= 2147483647LL) {
-                    a.B(0x49, 0x81, 0xC4); a.I32(static_cast<int32_t>(n.add_const)); // add r12, imm32
+                    a.B(0x49, 0x81, 0xC4); a.I32(static_cast<int32_t>(n.add_const));
                 } else {
-                    a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(n.add_const));      // mov rax, imm64
-                    a.B(0x49, 0x01, 0xC4);                                           // add r12, rax
+                    a.B(0x48, 0xB8); a.U64(static_cast<uint64_t>(n.add_const));
+                    a.B(0x49, 0x01, 0xC4);
                 }
             } else {
-                a.B(0x48, 0xB9); a.U64(n.add_sv_ptr);        // mov rcx, add_sv_ptr
-                a.B(0x48, 0x8D, 0x54, 0x24, 0x28);           // lea rdx, [rsp+0x28]
-                a.B(0x49, 0x89, 0xE8);                       // mov r8, rbp
-                a.B(0x45, 0x31, 0xC9);                       // xor r9d, r9d
-                a.B(0xC6, 0x44, 0x24, 0x20, 0x00);           // mov byte ptr [rsp+0x20], 0
-                a.B(0xFF, 0xD6);                             // call rsi
-                a.B(0x4C, 0x03, 0x64, 0x24, 0x28);           // add r12, [rsp+0x28]
+                a.B(0x48, 0xB9); a.U64(n.add_sv_ptr);
+                a.B(0x48, 0x8D, 0x54, 0x24, 0x28);
+                a.B(0x49, 0x89, 0xE8);
+                a.B(0x45, 0x31, 0xC9);
+                a.B(0xC6, 0x44, 0x24, 0x20, 0x00);
+                a.B(0xFF, 0xD6);
+                a.B(0x4C, 0x03, 0x64, 0x24, 0x28);
             }
 
             if (!is_last) {
                 a.GuardJccBoundary(6);
-                a.B(0x0F, 0x84); // jz rel32 epilogue_exit
+                a.B(0x0F, 0x84);
                 early_exit_disp32s.push_back(a.code.size());
                 a.I32(0);
             }
@@ -3631,19 +3587,19 @@ JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc) {
             std::memcpy(a.code.data() + d_off, &rel, 4);
         }
 
-        a.B(0x4C, 0x89, 0x27); // mov [rdi], r12
+        a.B(0x4C, 0x89, 0x27);
         if (desc.scope_guard_dtor != 0u) {
-            a.B(0x48, 0x8D, 0x4C, 0x24, 0x30); // lea rcx, [rsp+0x30]
+            a.B(0x48, 0x8D, 0x4C, 0x24, 0x30);
             a.EmitDirectCall(desc.scope_guard_dtor);
         }
-        a.B(0x48, 0x89, 0xF8);       // mov rax, rdi
-        a.B(0x48, 0x83, 0xC4, 0x50); // add rsp, 0x50
-        a.B(0x41, 0x5C);             // pop r12
-        a.B(0x5F);                   // pop rdi
-        a.B(0x5E);                   // pop rsi
-        a.B(0x5D);                   // pop rbp
-        a.B(0x5B);                   // pop rbx
-        a.B(0xC3);                   // ret
+        a.B(0x48, 0x89, 0xF8);
+        a.B(0x48, 0x83, 0xC4, 0x50);
+        a.B(0x41, 0x5C);
+        a.B(0x5F);
+        a.B(0x5E);
+        a.B(0x5D);
+        a.B(0x5B);
+        a.B(0xC3);
 
         if (a.overflowed) return nullptr;
 
@@ -3683,17 +3639,13 @@ inline uint64_t EstChildCostWeight(const BoolTriggerChildDesc& c) noexcept {
     return (c.scope_mask != 0ULL) ? 24ULL : 40ULL;
 }
 
-} // namespace
+}
 
 void SortPureTriggerChildrenSmith(BoolTriggerChildDesc* children,
                                   uint32_t count,
                                   TrigBoolMode mode) noexcept {
     if (!children || count < 2u) return;
 
-    // Short-circuit probability numerator in Q16:
-    //   AND: short-circuits when child evaluates FALSE -> maximize q_i / w_i
-    //   OR / NOR: short-circuits when child evaluates TRUE -> maximize p_i / w_i
-    // Respects c.invert polarity unless caller already provided post-invert fail_prob_q16.
     const bool maximize_fail_prob = (mode == TrigBoolMode::And);
     auto short_circuit_prob_q16 = [maximize_fail_prob](const BoolTriggerChildDesc& c) noexcept -> uint64_t {
         uint64_t q = (c.fail_prob_q16 != 0u) ? static_cast<uint64_t>(c.fail_prob_q16) : 32768ULL;
@@ -3821,13 +3773,13 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
 
     if (count == 0u) {
         X64Asm a;
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
         if (default_true) {
-            a.B(0xB8); a.I32(1);     // mov eax, 1
+            a.B(0xB8); a.I32(1);
         } else {
-            a.B(0x31, 0xC0);         // xor eax, eax
+            a.B(0x31, 0xC0);
         }
-        a.B(0xC3);                   // ret
+        a.B(0xC3);
         void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
         if (!mem) return nullptr;
         g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
@@ -3893,114 +3845,99 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
         if (any_scope_mask || any_inline_ct) {
             a.cold.reserve(static_cast<size_t>(count) * 80u);
         }
-        // Prologue matching UnwindInfoTrig (13 bytes, 16-byte aligned):
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64 (4)
-        a.B(0x53);                   // push rbx (5)
-        a.B(0x41, 0x55);             // push r13 (7)
-        a.B(0x41, 0x56);             // push r14 (9)
-        a.B(0x48, 0x83, 0xEC, 0x20); // sub rsp, 0x20 (13)
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
+        a.B(0x53);
+        a.B(0x41, 0x55);
+        a.B(0x41, 0x56);
+        a.B(0x48, 0x83, 0xEC, 0x20);
 
-        a.B(0x48, 0x89, 0xD3);       // mov rbx, rdx (scope_ctx)
+        a.B(0x48, 0x89, 0xD3);
 
         if (any_scope_mask) {
-            // Load scope->bits (+scope_type_off) into r13 and initialize lazy IsValid cache r14d = -1.
-            // Null-scope guard: if rbx == 0 -> r13 = 0, r14d = 0 (never dereferences nullptr).
-            a.B(0x45, 0x31, 0xED);             // xor r13d, r13d
-            a.B(0x45, 0x31, 0xF6);             // xor r14d, r14d
-            a.B(0x48, 0x85, 0xDB);             // test rbx, rbx
+            a.B(0x45, 0x31, 0xED);
+            a.B(0x45, 0x31, 0xF6);
+            a.B(0x48, 0x85, 0xDB);
             const size_t jz_null_scope = a.EmitJcc8(0x74);
             if (scope_type_off <= 0x7Fu) {
-                a.B(0x4C, 0x8B, 0x6B, static_cast<uint8_t>(scope_type_off)); // mov r13, [rbx + disp8]
+                a.B(0x4C, 0x8B, 0x6B, static_cast<uint8_t>(scope_type_off));
             } else {
-                a.B(0x4C, 0x8B, 0xAB); a.I32(static_cast<int32_t>(scope_type_off)); // mov r13, [rbx + disp32]
+                a.B(0x4C, 0x8B, 0xAB); a.I32(static_cast<int32_t>(scope_type_off));
             }
-            a.B(0x41, 0xBE); a.I32(-1);        // mov r14d, -1 (uncached IsValid)
+            a.B(0x41, 0xBE); a.I32(-1);
             a.Patch8(jz_null_scope);
         }
 
         std::vector<size_t> early_disp32s;
         early_disp32s.reserve(count);
 
-        // Helper: emit inline CIsCountryTypeTrigger::Evaluate using volatile regs {rax, rcx, rdx}.
-        // Preserves callee-saved {rbx, r13, r14} and 16-byte stack alignment + 0x20 shadow space.
-        // Leaves flags set from `cmp qword ptr [rax + country_type_off], expected_imm64`.
-        // When emit_sete_al is true, also emits `sete al` right after `cmp`.
         auto emit_inline_is_country_type = [&](uint64_t expected_type, bool emit_sete_al, bool need_rbx_null_guard) {
-            // Cold path 1: slow_get_country (scope_bits != 4) -> call get_country_fn_va(rbx), jmp hot_have_country
             const size_t cold_slow_get = a.cold.size();
-            a.CB(0x48, 0x89, 0xD9); // mov rcx, rbx
+            a.CB(0x48, 0x89, 0xD9);
             a.EmitColdDirectCall(env->get_country_fn_va);
             const size_t fix_slow_have_idx = a.hc_fixups.size();
-            a.EmitColdJmpToHot(0u); // jmp hot_have_country (patched below)
+            a.EmitColdJmpToHot(0u);
 
-            // Cold path 2: null_country (null scope or pool lookup miss) -> rax = *null_country_slot_va
             const size_t cold_null_ctry = a.cold.size();
-            a.CB(0x48, 0xB8); a.CU64(env->null_country_slot_va); // mov rax, null_country_slot_va
-            a.CB(0x48, 0x8B, 0x00);                             // mov rax, [rax]
+            a.CB(0x48, 0xB8); a.CU64(env->null_country_slot_va);
+            a.CB(0x48, 0x8B, 0x00);
             const size_t fix_null_have_idx = a.hc_fixups.size();
-            a.EmitColdJmpToHot(0u);                             // jmp hot_have_country (patched below)
+            a.EmitColdJmpToHot(0u);
 
-            // Hot path:
-            // 0. Null-check rbx before dereferencing [rbx + scope_type_off] when not already guaranteed non-null.
             if (need_rbx_null_guard) {
-                a.B(0x48, 0x85, 0xDB);                    // test rbx, rbx
-                a.EmitHotJccToCold(0x84, cold_null_ctry); // jz cold_null_ctry
+                a.B(0x48, 0x85, 0xDB);
+                a.EmitHotJccToCold(0x84, cold_null_ctry);
             }
-            // 1. Verify scope_bits == 4
             if (scope_type_off <= 0x7Fu) {
-                a.B(0x48, 0x83, 0x7B, static_cast<uint8_t>(scope_type_off), 0x04); // cmp qword ptr [rbx + disp8], 4
+                a.B(0x48, 0x83, 0x7B, static_cast<uint8_t>(scope_type_off), 0x04);
             } else {
-                a.B(0x48, 0x83, 0xBB); a.I32(static_cast<int32_t>(scope_type_off)); a.B(0x04); // cmp qword ptr [rbx + disp32], 4
+                a.B(0x48, 0x83, 0xBB); a.I32(static_cast<int32_t>(scope_type_off)); a.B(0x04);
             }
-            a.EmitHotJccToCold(0x85, cold_slow_get);      // jne cold_slow_get
+            a.EmitHotJccToCold(0x85, cold_slow_get);
 
-            // 2. Check cached object pointer at [rbx + scope_dptr_off]
             if (scope_dptr_off <= 0x7Fu) {
-                a.B(0x48, 0x8B, 0x43, static_cast<uint8_t>(scope_dptr_off)); // mov rax, qword ptr [rbx + disp8]
+                a.B(0x48, 0x8B, 0x43, static_cast<uint8_t>(scope_dptr_off));
             } else {
-                a.B(0x48, 0x8B, 0x83); a.I32(static_cast<int32_t>(scope_dptr_off)); // mov rax, qword ptr [rbx + disp32]
+                a.B(0x48, 0x8B, 0x83); a.I32(static_cast<int32_t>(scope_dptr_off));
             }
-            a.B(0x48, 0x85, 0xC0);                        // test rax, rax
+            a.B(0x48, 0x85, 0xC0);
             a.GuardJccBoundary(6);
-            a.B(0x0F, 0x85);                              // jnz rel32 hot_have_country
+            a.B(0x0F, 0x85);
             const size_t jnz_have_disp32 = a.code.size();
             a.I32(0);
 
-            // 3. Inline CountryPool lookup using parameterized pool & country offsets
-            a.B(0x48, 0xB8); a.U64(env->country_pool_slot_va); // mov rax, country_pool_slot_va
-            a.B(0x48, 0x8B, 0x00);                        // mov rax, [rax]
-            a.B(0x48, 0x85, 0xC0);                        // test rax, rax
-            a.EmitHotJccToCold(0x84, cold_null_ctry);     // jz cold_null_ctry
+            a.B(0x48, 0xB8); a.U64(env->country_pool_slot_va);
+            a.B(0x48, 0x8B, 0x00);
+            a.B(0x48, 0x85, 0xC0);
+            a.EmitHotJccToCold(0x84, cold_null_ctry);
             if (scope_id_off <= 0x7Fu) {
-                a.B(0x8B, 0x53, static_cast<uint8_t>(scope_id_off)); // mov edx, dword ptr [rbx + disp8]
+                a.B(0x8B, 0x53, static_cast<uint8_t>(scope_id_off));
             } else {
-                a.B(0x8B, 0x93); a.I32(static_cast<int32_t>(scope_id_off)); // mov edx, dword ptr [rbx + disp32]
+                a.B(0x8B, 0x93); a.I32(static_cast<int32_t>(scope_id_off));
             }
-            a.B(0x8B, 0xCA);                              // mov ecx, edx
-            a.B(0x81, 0xE1); a.I32(0x00FFFFFF);           // and ecx, 0x00FFFFFF
+            a.B(0x8B, 0xCA);
+            a.B(0x81, 0xE1); a.I32(0x00FFFFFF);
             if (pool_cap_off <= 0x7Fu) {
-                a.B(0x3B, 0x48, static_cast<uint8_t>(pool_cap_off)); // cmp ecx, dword ptr [rax + disp8]
+                a.B(0x3B, 0x48, static_cast<uint8_t>(pool_cap_off));
             } else {
-                a.B(0x3B, 0x88); a.I32(static_cast<int32_t>(pool_cap_off)); // cmp ecx, dword ptr [rax + disp32]
+                a.B(0x3B, 0x88); a.I32(static_cast<int32_t>(pool_cap_off));
             }
-            a.EmitHotJccToCold(0x83, cold_null_ctry);     // jae cold_null_ctry
+            a.EmitHotJccToCold(0x83, cold_null_ctry);
             if (pool_entries_off <= 0x7Fu) {
-                a.B(0x48, 0x8B, 0x40, static_cast<uint8_t>(pool_entries_off)); // mov rax, qword ptr [rax + disp8]
+                a.B(0x48, 0x8B, 0x40, static_cast<uint8_t>(pool_entries_off));
             } else {
-                a.B(0x48, 0x8B, 0x80); a.I32(static_cast<int32_t>(pool_entries_off)); // mov rax, qword ptr [rax + disp32]
+                a.B(0x48, 0x8B, 0x80); a.I32(static_cast<int32_t>(pool_entries_off));
             }
-            a.B(0x48, 0x03, 0xC9);                        // add rcx, rcx
-            a.B(0x48, 0x8B, 0x44, 0xC8, 0x08);            // mov rax, qword ptr [rax + rcx*8 + 8]
-            a.B(0x48, 0x85, 0xC0);                        // test rax, rax
-            a.EmitHotJccToCold(0x84, cold_null_ctry);     // jz cold_null_ctry
+            a.B(0x48, 0x03, 0xC9);
+            a.B(0x48, 0x8B, 0x44, 0xC8, 0x08);
+            a.B(0x48, 0x85, 0xC0);
+            a.EmitHotJccToCold(0x84, cold_null_ctry);
             if (country_id_off <= 0x7Fu) {
-                a.B(0x39, 0x50, static_cast<uint8_t>(country_id_off)); // cmp dword ptr [rax + disp8], edx
+                a.B(0x39, 0x50, static_cast<uint8_t>(country_id_off));
             } else {
-                a.B(0x39, 0x90); a.I32(static_cast<int32_t>(country_id_off)); // cmp dword ptr [rax + disp32], edx
+                a.B(0x39, 0x90); a.I32(static_cast<int32_t>(country_id_off));
             }
-            a.EmitHotJccToCold(0x85, cold_null_ctry);     // jne cold_null_ctry
+            a.EmitHotJccToCold(0x85, cold_null_ctry);
 
-            // hot_have_country:
             const size_t hot_have_country = a.code.size();
             a.hc_fixups[fix_slow_have_idx].target_off = hot_have_country;
             a.hc_fixups[fix_null_have_idx].target_off = hot_have_country;
@@ -4008,14 +3945,14 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                 static_cast<intptr_t>(hot_have_country) - static_cast<intptr_t>(jnz_have_disp32 + 4u));
             std::memcpy(a.code.data() + jnz_have_disp32, &rel_hc, 4);
 
-            a.B(0x48, 0xB9); a.U64(expected_type);        // mov rcx, expected_type
+            a.B(0x48, 0xB9); a.U64(expected_type);
             if (country_type_off <= 0x7Fu) {
-                a.B(0x48, 0x39, 0x48, static_cast<uint8_t>(country_type_off)); // cmp qword ptr [rax + disp8], rcx
+                a.B(0x48, 0x39, 0x48, static_cast<uint8_t>(country_type_off));
             } else {
-                a.B(0x48, 0x39, 0x88); a.I32(static_cast<int32_t>(country_type_off)); // cmp qword ptr [rax + disp32], rcx
+                a.B(0x48, 0x39, 0x88); a.I32(static_cast<int32_t>(country_type_off));
             }
             if (emit_sete_al) {
-                a.B(0x0F, 0x94, 0xC0);                    // sete al
+                a.B(0x0F, 0x94, 0xC0);
             }
         };
 
@@ -4027,50 +3964,49 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
 
             if (c.scope_mask != 0ULL) {
                 const size_t cold_call_v7 = a.cold.size();
-                a.CB(0x48, 0x8B, 0x03);             // mov rax, [rbx]
-                a.CB(0x48, 0x89, 0xD9);             // mov rcx, rbx
+                a.CB(0x48, 0x8B, 0x03);
+                a.CB(0x48, 0x89, 0xD9);
                 if (scope_isvalid_vslot_off <= 0x7Fu) {
-                    a.CB(0xFF, 0x50, static_cast<uint8_t>(scope_isvalid_vslot_off)); // call qword ptr [rax + disp8]
+                    a.CB(0xFF, 0x50, static_cast<uint8_t>(scope_isvalid_vslot_off));
                 } else {
-                    a.CB(0xFF, 0x90); a.CI32(static_cast<int32_t>(scope_isvalid_vslot_off)); // call qword ptr [rax + disp32]
+                    a.CB(0xFF, 0x90); a.CI32(static_cast<int32_t>(scope_isvalid_vslot_off));
                 }
-                a.CB(0x44, 0x0F, 0xB6, 0xF0);       // movzx r14d, al
-                a.CB(0x45, 0x85, 0xF6);             // test r14d, r14d
+                a.CB(0x44, 0x0F, 0xB6, 0xF0);
+                a.CB(0x45, 0x85, 0xF6);
                 const size_t fix_v7_ok_idx = a.hc_fixups.size();
-                a.EmitColdJccToHot(0x85, 0u);       // jnz hot_scope_ok (patched below)
+                a.EmitColdJccToHot(0x85, 0u);
 
                 const size_t cold_scope_fail = a.cold.size();
                 size_t fix_v23_ok_idx    = SIZE_MAX;
                 size_t fix_null_done_idx = SIZE_MAX;
                 if (c.v23_fallback != 0u) {
-                    a.CB(0x31, 0xC0);               // xor eax, eax
-                    a.CB(0x48, 0x85, 0xDB);         // test rbx, rbx
+                    a.CB(0x31, 0xC0);
+                    a.CB(0x48, 0x85, 0xDB);
                     fix_null_done_idx = a.hc_fixups.size();
-                    a.EmitColdJccToHot(0x84, 0u);   // jz hot_eval_done (patched below)
-                    a.CB(0x48, 0xB9); a.CU64(c.child_ptr);    // mov rcx, child_ptr
-                    a.CB(0x48, 0x89, 0xDA);                   // mov rdx, rbx
+                    a.EmitColdJccToHot(0x84, 0u);
+                    a.CB(0x48, 0xB9); a.CU64(c.child_ptr);
+                    a.CB(0x48, 0x89, 0xDA);
                     a.EmitColdDirectCall(c.v23_fallback);
-                    a.CB(0x84, 0xC0);                         // test al, al
+                    a.CB(0x84, 0xC0);
                     fix_v23_ok_idx = a.hc_fixups.size();
-                    a.EmitColdJccToHot(0x85, 0u);   // jnz hot_scope_ok (patched below)
+                    a.EmitColdJccToHot(0x85, 0u);
                 } else {
-                    a.CB(0x31, 0xC0);               // xor eax, eax
+                    a.CB(0x31, 0xC0);
                 }
                 const size_t fix_fail_done_idx = a.hc_fixups.size();
-                a.EmitColdJmpToHot(0u);             // jmp hot_eval_done (patched below)
+                a.EmitColdJmpToHot(0u);
 
-                // Hot path: inline scope_mask test + cached r14d IsValid check
                 if (c.scope_mask <= 0x7FFFFFFFULL) {
                     a.B(0x49, 0xF7, 0xC5);
-                    a.I32(static_cast<int32_t>(c.scope_mask)); // test r13, imm32
+                    a.I32(static_cast<int32_t>(c.scope_mask));
                 } else {
-                    a.B(0x48, 0xB8); a.U64(c.scope_mask);      // mov rax, imm64
-                    a.B(0x4C, 0x85, 0xE8);                     // test rax, r13
+                    a.B(0x48, 0xB8); a.U64(c.scope_mask);
+                    a.B(0x4C, 0x85, 0xE8);
                 }
-                a.EmitHotJccToCold(0x84, cold_scope_fail);     // jz cold_scope_fail
-                a.B(0x45, 0x85, 0xF6);                         // test r14d, r14d
-                a.EmitHotJccToCold(0x84, cold_scope_fail);     // jz cold_scope_fail (known invalid)
-                a.EmitHotJccToCold(0x88, cold_call_v7);        // js cold_call_v7    (uncached == -1)
+                a.EmitHotJccToCold(0x84, cold_scope_fail);
+                a.B(0x45, 0x85, 0xF6);
+                a.EmitHotJccToCold(0x84, cold_scope_fail);
+                a.EmitHotJccToCold(0x88, cold_call_v7);
 
                 const size_t hot_scope_ok = a.code.size();
                 a.hc_fixups[fix_v7_ok_idx].target_off = hot_scope_ok;
@@ -4081,8 +4017,8 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                 if (inline_ct) {
                     emit_inline_is_country_type(c.inline_imm64, true, false);
                 } else {
-                    a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
-                    a.B(0x48, 0x89, 0xDA);               // mov rdx, rbx
+                    a.B(0x48, 0xB9); a.U64(c.child_ptr);
+                    a.B(0x48, 0x89, 0xDA);
                     a.EmitDirectCall(c.eval_fn);
                 }
 
@@ -4095,8 +4031,8 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                 direct_cmp_branch = (c.opt_fn == 0u);
                 emit_inline_is_country_type(c.inline_imm64, !direct_cmp_branch, true);
             } else {
-                a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
-                a.B(0x48, 0x89, 0xDA);               // mov rdx, rbx
+                a.B(0x48, 0xB9); a.U64(c.child_ptr);
+                a.B(0x48, 0x89, 0xDA);
                 a.EmitDirectCall(c.eval_fn);
             }
 
@@ -4106,24 +4042,24 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                 early_disp32s.push_back(a.code.size());
                 a.I32(0);
             } else {
-                a.B(0x84, 0xC0);                     // test al, al
+                a.B(0x84, 0xC0);
 
                 if (c.opt_fn == 0u) {
                     a.GuardJccBoundary(6);
-                    a.B(0x0F, child_skip_nz ? 0x84 : 0x85); // jz (skip_if_nz) or jnz (!skip_if_nz) early_ret
+                    a.B(0x0F, child_skip_nz ? 0x84 : 0x85);
                     early_disp32s.push_back(a.code.size());
                     a.I32(0);
                 } else {
                     a.GuardJccBoundary(6);
-                    a.B(0x0F, child_skip_nz ? 0x85 : 0x84); // jnz or jz next_child
+                    a.B(0x0F, child_skip_nz ? 0x85 : 0x84);
                     const size_t next_disp32 = a.code.size();
                     a.I32(0);
 
-                    a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
+                    a.B(0x48, 0xB9); a.U64(c.child_ptr);
                     a.EmitDirectCall(c.opt_fn);
-                    a.B(0x84, 0xC0);                     // test al, al
+                    a.B(0x84, 0xC0);
                     a.GuardJccBoundary(6);
-                    a.B(0x0F, 0x84);                     // jz rel32 early_ret
+                    a.B(0x0F, 0x84);
                     early_disp32s.push_back(a.code.size());
                     a.I32(0);
 
@@ -4134,13 +4070,12 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
             }
         }
 
-        // default_ret:
         if (default_true) {
-            a.B(0xB8); a.I32(1);   // mov eax, 1
+            a.B(0xB8); a.I32(1);
         } else {
-            a.B(0x31, 0xC0);       // xor eax, eax
+            a.B(0x31, 0xC0);
         }
-        const size_t jmp_epi = a.EmitJmp8(); // GuardJccBoundary(2) + EB rel8
+        const size_t jmp_epi = a.EmitJmp8();
 
         const size_t early_off = a.code.size();
         for (size_t d_off : early_disp32s) {
@@ -4149,18 +4084,17 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
             std::memcpy(a.code.data() + d_off, &rel_e, 4);
         }
         if (default_true) {
-            a.B(0x31, 0xC0);       // xor eax, eax (AND/NOR early fail -> 0)
+            a.B(0x31, 0xC0);
         } else {
-            a.B(0xB8); a.I32(1);   // mov eax, 1   (OR early pass -> 1)
+            a.B(0xB8); a.I32(1);
         }
 
-        // epi:
         a.Patch8(jmp_epi);
-        a.B(0x48, 0x83, 0xC4, 0x20); // add rsp, 0x20
-        a.B(0x41, 0x5E);             // pop r14
-        a.B(0x41, 0x5D);             // pop r13
-        a.B(0x5B);                   // pop rbx
-        a.B(0xC3);                   // ret
+        a.B(0x48, 0x83, 0xC4, 0x20);
+        a.B(0x41, 0x5E);
+        a.B(0x41, 0x5D);
+        a.B(0x5B);
+        a.B(0xC3);
 
         if (a.overflowed) return nullptr;
 
@@ -4192,7 +4126,6 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
     if (leaf_count > 64u) return nullptr;
     if (leaf_count > 0u && !leaves) return nullptr;
 
-    // Resolve root node: auto-detect unique in-degree-0 internal node when root_node == 0xFFFFu.
     uint16_t root = root_node;
     if (root == 0xFFFFu) {
         std::vector<uint32_t> indeg(dag_count, 0u);
@@ -4213,16 +4146,15 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
     }
     if (root >= dag_count) return nullptr;
 
-    // Terminal root fast path (constant 0 or 1 leaf function).
     if (dag[root].pred_idx < 0) {
         X64Asm a;
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
         if (dag[root].term_value != 0u) {
-            a.B(0xB8); a.I32(1);     // mov eax, 1
+            a.B(0xB8); a.I32(1);
         } else {
-            a.B(0x31, 0xC0);         // xor eax, eax
+            a.B(0x31, 0xC0);
         }
-        a.B(0xC3);                   // ret
+        a.B(0xC3);
         void* mem = CommitJitCode(a.code.data(), a.code.size(), UnwindKind::Leaf);
         if (!mem) return nullptr;
         g_jit_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
@@ -4230,14 +4162,13 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
         return reinterpret_cast<JitBoolTriggerFn>(mem);
     }
 
-    // DFS topological sort from root (verifies acyclicity & collects reachable internal nodes).
-    std::vector<uint8_t>  color(dag_count, 0u); // 0=unvisited, 1=visiting, 2=done
+    std::vector<uint8_t>  color(dag_count, 0u);
     std::vector<uint16_t> post_order;
     post_order.reserve(dag_count);
 
     auto dfs = [&](auto&& self, uint16_t u) -> bool {
         if (u >= dag_count) return false;
-        if (color[u] == 1u) return false; // cycle detected
+        if (color[u] == 1u) return false;
         if (color[u] == 2u) return true;
         color[u] = 1u;
         if (dag[u].pred_idx >= 0) {
@@ -4252,7 +4183,6 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
     };
     if (!dfs(dfs, root) || post_order.empty()) return nullptr;
 
-    // Reverse post-order puts root first and every parent before its children.
     std::reverse(post_order.begin(), post_order.end());
     const size_t n_emit = post_order.size();
 
@@ -4305,25 +4235,24 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
             a.cold.reserve(n_emit * 80u);
         }
 
-        // Prologue matching UnwindKind::Trig (13 bytes, 16-byte aligned):
-        a.B(0xF3, 0x0F, 0x1E, 0xFA); // ENDBR64
-        a.B(0x53);                   // push rbx
-        a.B(0x41, 0x55);             // push r13
-        a.B(0x41, 0x56);             // push r14
-        a.B(0x48, 0x83, 0xEC, 0x20); // sub rsp, 0x20
-        a.B(0x48, 0x89, 0xD3);       // mov rbx, rdx (scope_ctx)
+        a.B(0xF3, 0x0F, 0x1E, 0xFA);
+        a.B(0x53);
+        a.B(0x41, 0x55);
+        a.B(0x41, 0x56);
+        a.B(0x48, 0x83, 0xEC, 0x20);
+        a.B(0x48, 0x89, 0xD3);
 
         if (any_scope_mask) {
-            a.B(0x45, 0x31, 0xED);             // xor r13d, r13d
-            a.B(0x45, 0x31, 0xF6);             // xor r14d, r14d
-            a.B(0x48, 0x85, 0xDB);             // test rbx, rbx
+            a.B(0x45, 0x31, 0xED);
+            a.B(0x45, 0x31, 0xF6);
+            a.B(0x48, 0x85, 0xDB);
             const size_t jz_null_scope = a.EmitJcc8(0x74);
             if (scope_type_off <= 0x7Fu) {
                 a.B(0x4C, 0x8B, 0x6B, static_cast<uint8_t>(scope_type_off));
             } else {
                 a.B(0x4C, 0x8B, 0xAB); a.I32(static_cast<int32_t>(scope_type_off));
             }
-            a.B(0x41, 0xBE); a.I32(-1);        // mov r14d, -1
+            a.B(0x41, 0xBE); a.I32(-1);
             a.Patch8(jz_null_scope);
         }
 
@@ -4408,10 +4337,9 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
             } else {
                 a.B(0x48, 0x39, 0x88); a.I32(static_cast<int32_t>(country_type_off));
             }
-            a.B(0x0F, 0x94, 0xC0); // sete al
+            a.B(0x0F, 0x94, 0xC0);
         };
 
-        // Synthetic target IDs: [0..dag_count-1] -> DAG nodes; dag_count -> term_false; dag_count+1 -> term_true.
         const uint32_t kTermFalseId = dag_count;
         const uint32_t kTermTrueId  = dag_count + 1u;
         auto resolve_target = [&](uint16_t nid) noexcept -> uint32_t {
@@ -4512,16 +4440,15 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
             } else if (is_ct) {
                 emit_inline_ct(c.inline_imm64, true);
             } else {
-                a.B(0x48, 0xB9); a.U64(c.child_ptr); // mov rcx, child_ptr
-                a.B(0x48, 0x89, 0xDA);               // mov rdx, rbx
+                a.B(0x48, 0xB9); a.U64(c.child_ptr);
+                a.B(0x48, 0x89, 0xDA);
                 a.EmitDirectCall(c.eval_fn);
             }
 
-            a.B(0x84, 0xC0); // test al, al
+            a.B(0x84, 0xC0);
 
             const uint32_t t_true  = resolve_target(nd.on_true);
             const uint32_t t_false = resolve_target(nd.on_false);
-            // Raw al != 0 branches to raw_nz; raw al == 0 branches to raw_z.
             const uint32_t raw_nz = c.invert ? t_false : t_true;
             const uint32_t raw_z  = c.invert ? t_true  : t_false;
 
@@ -4533,28 +4460,28 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
                     emit_dag_jmp(raw_nz);
                 }
             } else if (raw_nz == next_fallthrough) {
-                emit_dag_jcc(0x84 /* jz */, raw_z);
+                emit_dag_jcc(0x84, raw_z);
             } else if (raw_z == next_fallthrough) {
-                emit_dag_jcc(0x85 /* jnz */, raw_nz);
+                emit_dag_jcc(0x85, raw_nz);
             } else {
-                emit_dag_jcc(0x85 /* jnz */, raw_nz);
+                emit_dag_jcc(0x85, raw_nz);
                 emit_dag_jmp(raw_z);
             }
         }
 
         node_offsets[kTermTrueId] = a.code.size();
-        a.B(0xB8); a.I32(1); // mov eax, 1
+        a.B(0xB8); a.I32(1);
         const size_t jmp_epi = a.EmitJmp8();
 
         node_offsets[kTermFalseId] = a.code.size();
-        a.B(0x31, 0xC0); // xor eax, eax
+        a.B(0x31, 0xC0);
 
         a.Patch8(jmp_epi);
-        a.B(0x48, 0x83, 0xC4, 0x20); // add rsp, 0x20
-        a.B(0x41, 0x5E);             // pop r14
-        a.B(0x41, 0x5D);             // pop r13
-        a.B(0x5B);                   // pop rbx
-        a.B(0xC3);                   // ret
+        a.B(0x48, 0x83, 0xC4, 0x20);
+        a.B(0x41, 0x5E);
+        a.B(0x41, 0x5D);
+        a.B(0x5B);
+        a.B(0xC3);
 
         for (const auto& fx : dag_fixups) {
             const int64_t rel = static_cast<int64_t>(node_offsets[fx.target_id]) -

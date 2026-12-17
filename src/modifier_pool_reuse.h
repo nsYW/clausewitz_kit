@@ -1,5 +1,4 @@
 #pragma once
-// Sparse in-place modifier reset buffer & post-freeze immutable shared modifier table.
 
 #include <algorithm>
 #include <atomic>
@@ -254,7 +253,6 @@ struct DefaultModifierKeyHasher {
     }
 };
 
-// Populate single-threaded via insert()/emplace(), then freeze() for lock-free concurrent get().
 template <
     typename KeyT,
     typename ModT,
@@ -420,7 +418,6 @@ public:
         frozen_.store(true, std::memory_order_release);
     }
 
-    // Opt-in PtrHash MPHF freeze (falls back to standard freeze() on build failure).
     bool freeze_ptrhash() {
         if (frozen_.load(std::memory_order_acquire)) {
             return use_ptrhash_;
@@ -445,7 +442,6 @@ public:
             return false;
         }
 
-        // In-place cycle permutation into MPHF slot order (avoids default-ctor requirement).
         std::vector<uint32_t> dest(n);
         for (size_t i = 0u; i < n; ++i) {
             dest[i] = mph.LookupSlot(hashes[i]);
@@ -520,11 +516,11 @@ private:
     bool                    use_ptrhash_{false};
 };
 
-} // namespace ckit::mod
+}
 
 namespace ckit {
 using mod::ModifierResetStats;
 using mod::ModifierResetBuffer;
 using mod::DefaultModifierKeyHasher;
 using mod::SharedModifierTable;
-} // namespace ckit
+}

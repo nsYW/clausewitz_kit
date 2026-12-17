@@ -17,8 +17,8 @@ namespace {
 static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized");
 static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must be pointer-sized");
 
-constexpr uint64_t kMaxSingleFileBytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB safety cap
-constexpr DWORD    kReadChunkBytes     = 4u * 1024u * 1024u;         // 4 MiB read chunks
+constexpr uint64_t kMaxSingleFileBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr DWORD    kReadChunkBytes     = 4u * 1024u * 1024u;
 
 class ScopedSrwExclusive {
 public:
@@ -218,7 +218,7 @@ uint32_t ComputeDefaultWorkerCount() noexcept {
     return (std::min)(cores, 8u);
 }
 
-} // namespace
+}
 
 DeferredChecksumPipeline::DeferredChecksumPipeline() noexcept {
     InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&srw_storage_));
@@ -297,7 +297,6 @@ bool DeferredChecksumPipeline::start_async(
         return false;
     }
 
-    // Canonicalize into strict ascending seq_index order before launching workers.
     std::stable_sort(items_.begin(), items_.end(),
                      [](const WorkItem& a, const WorkItem& b) noexcept {
                          return a.seq_index < b.seq_index;
@@ -332,7 +331,6 @@ bool DeferredChecksumPipeline::start_async(
             worker_handles_.push_back(static_cast<void*>(hCoord));
             return true;
         }
-        // Fallback inline execution if thread creation fails under resource exhaustion.
         pool_coordinator_loop();
         state_ = cancel_requested_.load(std::memory_order_acquire)
             ? PipelineState::Cancelled
@@ -612,4 +610,4 @@ void DeferredChecksumPipeline::PoolIndexedCallback(
     self->process_item(static_cast<size_t>(index));
 }
 
-} // namespace ckit::checksum
+}

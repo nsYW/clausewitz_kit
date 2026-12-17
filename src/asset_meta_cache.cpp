@@ -16,7 +16,7 @@ static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized")
 
 constexpr uint64_t kFnvOffsetBasis = 0xCBF29CE484222325ULL;
 constexpr uint64_t kFnvPrime       = 0x100000001B3ULL;
-constexpr uint64_t kMaxCacheBytes  = 64ULL * 1024ULL * 1024ULL; // 64 MiB hard cap
+constexpr uint64_t kMaxCacheBytes  = 64ULL * 1024ULL * 1024ULL;
 
 std::atomic<uint64_t> g_tmp_seq{0u};
 
@@ -72,18 +72,12 @@ private:
     bool     locked_;
 };
 
-// Zero-allocation streaming Windows path normalizer for UTF-8 strings:
-// - Strips repeated leading "./" or ".\" (and immediately following slashes)
-// - Maps '\' -> '/'
-// - Collapses repeated slashes "//" -> "/"
-// - Lowercases ASCII 'A'-'Z' -> 'a'-'z'
 class NormalizedPathCursor {
 public:
     explicit NormalizedPathCursor(std::string_view sv) noexcept : sv_(sv), idx_(0u) {
         skip_leading_dot_slashes();
     }
 
-    // Returns next normalized byte [0..255], or -1 at end of stream.
     [[nodiscard]] int next() noexcept {
         if (idx_ >= sv_.size()) {
             return -1;
@@ -377,7 +371,7 @@ bool ReadAll(HANDLE hFile, uint8_t* dst, size_t len) noexcept {
     return true;
 }
 
-} // namespace
+}
 
 uint64_t HashAssetPath(std::string_view path) noexcept {
     return HashNormalizedPathUtf8(path);
@@ -849,4 +843,4 @@ void LocDedupIndex::clear() noexcept {
     duplicate_count_skipped_ = 0u;
 }
 
-} // namespace ckit::asset
+}

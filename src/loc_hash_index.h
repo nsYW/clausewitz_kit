@@ -1,10 +1,4 @@
 #pragma once
-// Wait-free O(1) localisation table cache (0 LOCK ops on hot reads, retired-list UAF-safe).
-// Uses an owned contiguous sorted copy + adaptive <=16-bit Radix Prefix Directory (<=256 KB,
-// ~3 entries per bucket on 1 cache line, exact std::lower_bound first-entry semantics) for
-// sorted 64-bit FNV-1a tables, with open-addressing fallback for unsorted inputs, and
-// per-object stability tracking so multi-table (e.g. primary + fallback language) alternating
-// lookups never ping-pong reset the build counter.
 
 #include <atomic>
 #include <cstddef>
@@ -26,7 +20,7 @@ static_assert(sizeof(LocHashEntry) == 16u, "LocHashEntry must be 16 bytes");
 struct LocHashSlot {
     uint64_t hash64 = 0u;
     int32_t  off    = 0;
-    uint32_t tag    = 0u; // 0 = empty, 1 = occupied
+    uint32_t tag    = 0u;
 };
 static_assert(sizeof(LocHashSlot) == 16u, "LocHashSlot must be 16 bytes");
 
@@ -37,13 +31,11 @@ struct LocHashSnapshot {
     uint32_t                        epoch         = 0u;
     uint32_t                        session_epoch = 0u;
 
-    // Mode 1 (primary): owned sorted copy + adaptive radix prefix directory (<=256 KB).
     bool                            use_radix     = false;
     uint32_t                        radix_shift   = 64u;
     std::unique_ptr<LocHashEntry[]> entries;
     std::unique_ptr<uint32_t[]>     buckets;
 
-    // Mode 2 (fallback for unsorted arrays): Fibonacci open-addressing table.
     uint32_t                        shift         = 60u;
     uint32_t                        mask          = 0u;
     std::unique_ptr<LocHashSlot[]>  slots;
@@ -86,7 +78,6 @@ struct LocHashSnapshot {
         }
 
         if (is_sorted) {
-            // Choose adaptive radix bits so average bucket holds ~2-4 entries, capped at 16 bits (256 KB).
             uint32_t radix_bits = 4u;
             const size_t target = n >> 1u;
             while (radix_bits < 16u && (size_t(1) << (radix_bits + 1u)) <= target) {
@@ -125,7 +116,6 @@ struct LocHashSnapshot {
             return true;
         }
 
-        // Unsorted fallback: open-addressing Fibonacci hash table preserving FIRST-entry semantics.
         size_t cap = 16u;
         const size_t min_cap = n * 2u;
         while (cap < min_cap && cap < (size_t(1) << 26u)) {
@@ -204,7 +194,6 @@ struct LocHashSnapshot {
                 }
                 return false;
             }
-            // Binary search (lower_bound) for dense/skewed bucket, exact first-entry semantics.
             while (lo < hi) {
                 const uint32_t mid = lo + ((hi - lo) >> 1u);
                 if (arr[mid].hash64 < h) {
@@ -237,9 +226,7 @@ struct LocHashSnapshot {
     }
 };
 
-// Wait-free reader cache (0 LOCK instructions on hot path, zero UAF ever).
-// Active snapshots live in `snaps_`; replaced snapshots are retained in
-// `retired_` and destroyed only at process exit.
+// Replaced snapshots remain in retired_ until process exit so wait-free readers never hit UAF.
 class LocHashTableCache {
 public:
     static constexpr size_t kMaxSlots   = 8u;
@@ -298,8 +285,6 @@ public:
                 break;
             }
 
-            // Per-object stability tracking so alternating primary/fallback language tables
-            // accumulate hits independently instead of resetting each other on every call.
             if (build_threshold > 1u) {
                 StableTracker* tr = nullptr;
                 for (size_t i = 0u; i < kMaxSlots; ++i) {
@@ -329,7 +314,6 @@ public:
                     tr->hits  = 1u;
                     break;
                 }
-                // Adaptive backoff on rapid startup mutations: 64 -> 128 -> 256 -> 512 -> 1024 -> 2048.
                 const uint32_t shift_bo = (tr->rebuilds < 5u) ? tr->rebuilds : 5u;
                 uint32_t eff_thresh = build_threshold << shift_bo;
                 if (eff_thresh > 2048u) eff_thresh = 2048u;
@@ -477,4 +461,4 @@ inline const char* LocFindByHashFast(const uint8_t* self,
     return buf + static_cast<ptrdiff_t>(entry_off);
 }
 
-} // namespace ckit::loc
+}

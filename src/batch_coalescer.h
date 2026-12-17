@@ -1,5 +1,4 @@
 #pragma once
-// Nestable batch coalescers, Phreak same-frame annihilation staging, and 64-domain topological DAG coalescer.
 
 #include <algorithm>
 #include <bit>
@@ -10,7 +9,6 @@
 
 namespace ckit::batch {
 
-// Main-thread nestable dirty-flag coalescer; flushes once on outermost Scope exit.
 class NestableBatchCoalescer {
 public:
     using FlushFn = void(*)(void* ctx);
@@ -82,7 +80,6 @@ private:
     uint64_t flush_count_     = 0u;
 };
 
-// RAII guard for native engine nestable scopes; checks optional re-entrancy predicate.
 class NativeScopeGuard {
 public:
     using FnVoid      = void(*)();
@@ -112,7 +109,6 @@ private:
     bool   engaged_ = false;
 };
 
-// Main-thread/thread_local re-entrant deferred rebuild coalescer (zero heap/atomics).
 class ScopedDeferredCoalescer {
 public:
     using PlainFn = void(*)();
@@ -253,7 +249,6 @@ private:
     uint64_t flush_count_       = 0u;
 };
 
-// Phreak same-frame annihilation algebra: Insert o Delete = None; deterministic ascending entity_id drain.
 enum class PhreakOp : uint8_t {
     None   = 0u,
     Insert = 1u,
@@ -266,8 +261,8 @@ enum class PhreakOp : uint8_t {
     if (next == PhreakOp::None) return prev;
     switch (prev) {
         case PhreakOp::Insert:
-            if (next == PhreakOp::Delete) return PhreakOp::None; // Insert o Delete = bottom (annihilate)
-            return PhreakOp::Insert;                             // Insert o {Insert, Update} = Insert
+            if (next == PhreakOp::Delete) return PhreakOp::None;
+            return PhreakOp::Insert;
         case PhreakOp::Update:
             return (next == PhreakOp::Delete) ? PhreakOp::Delete : PhreakOp::Update;
         case PhreakOp::Delete:
@@ -400,7 +395,6 @@ private:
     uint64_t   annihilated_count_ = 0u;
 };
 
-// 64-domain topological DAG coalescer (u < v) with O(1) ancestor ReadBarrier and ascending entity flush.
 class TemporalCascadeCoalescer {
 public:
     static constexpr uint32_t kMaxDomains  = 64u;
@@ -462,7 +456,6 @@ public:
         return true;
     }
 
-    // Requires upstream_dom < downstream_dom to enforce DAG acyclicity.
     bool AddDependency(uint32_t upstream_dom, uint32_t downstream_dom) noexcept {
         if (upstream_dom >= downstream_dom || downstream_dom >= kMaxDomains) return false;
         anc_mask_[downstream_dom] |= anc_mask_[upstream_dom];
@@ -586,7 +579,7 @@ private:
     PhreakStagingTable<256u> staging_{};
 };
 
-} // namespace ckit::batch
+}
 
 namespace ckit {
 using batch::ScopedDeferredCoalescer;
@@ -594,4 +587,4 @@ using batch::PhreakOp;
 using batch::ComposePhreakOp;
 using batch::PhreakStagingTable;
 using batch::TemporalCascadeCoalescer;
-} // namespace ckit
+}

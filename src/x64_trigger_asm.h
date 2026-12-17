@@ -1,5 +1,4 @@
 #pragma once
-// W^X dual-mapped micro-JIT slab pool & compact x86-64 trigger emitter (JCC erratum pad + SEH unwind).
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -76,8 +75,7 @@ public:
         std::memcpy(rw_dst, code_bytes, len);
         cur_slab_->used = aligned + len;
 #if defined(_M_X64) || defined(__x86_64__)
-        // x86-64 maintains hardware D-cache/I-cache coherence; avoid per-function NtFlushInstructionCache
-        // syscalls that trigger heavy HVCI/VBS overhead on 40k+ trigger mods (paired with reader acquire).
+        // x86-64 hardware I/D-cache coherence avoids per-function NtFlushInstructionCache HVCI/VBS overhead (paired with reader acquire).
         std::atomic_thread_fence(std::memory_order_release);
 #else
         FlushInstructionCache(GetCurrentProcess(), rx_dst, len);
@@ -175,7 +173,6 @@ private:
         auto* slab = new Slab();
 
         eng::mem::WxDualMap reg{};
-        // Strict W^X dual-mapping: PAGE_READWRITE + PAGE_EXECUTE_READ (zero RWX, zero VirtualProtect race)
         if (!eng::mem::AllocWxDualMap(sz, true, reg, true) || !reg.rx_base || !reg.rw_base || !reg.wx_dual) {
             delete slab;
             return nullptr;
@@ -186,16 +183,16 @@ private:
         slab->rx_base = reg.rx_base;
         slab->cap     = reg.size;
 
-        // Matches CompactX64Asm::EmitPrologue(): endbr64(4); push rbx(5); push rsi(6); push rdi(7); sub rsp, 0x20(11)
+        // Matches CompactX64Asm::EmitPrologue(): endbr64(4); push rbx(5); push rsi(6); push rdi(7); sub rsp, 0x20(11).
         UnwindInfoProlog uil2{};
         uil2.ver_flags = 1u;
         uil2.prolog_sz = 11u;
         uil2.code_cnt  = 4u;
         uil2.frame_reg = 0u;
-        uil2.codes[0]  = MakeUnwindCode(11u, 2u, (0x20u / 8u) - 1u); // UWOP_ALLOC_SMALL 0x20
-        uil2.codes[1]  = MakeUnwindCode(7u,  0u, 7u);                // UWOP_PUSH_NONVOL RDI
-        uil2.codes[2]  = MakeUnwindCode(6u,  0u, 6u);                // UWOP_PUSH_NONVOL RSI
-        uil2.codes[3]  = MakeUnwindCode(5u,  0u, 3u);                // UWOP_PUSH_NONVOL RBX
+        uil2.codes[0]  = MakeUnwindCode(11u, 2u, (0x20u / 8u) - 1u);
+        uil2.codes[1]  = MakeUnwindCode(7u,  0u, 7u);
+        uil2.codes[2]  = MakeUnwindCode(6u,  0u, 6u);
+        uil2.codes[3]  = MakeUnwindCode(5u,  0u, 3u);
 
         UnwindInfoLeaf uileaf{};
         uileaf.ver_flags = 1u;
@@ -233,7 +230,6 @@ private:
     std::vector<Slab*> all_slabs_;
 };
 
-// Compact x86-64 emitter with rel32 labels, cold block out-of-line stubs, and JCC erratum mitigation.
 struct CompactX64Asm {
     static constexpr uint8_t RAX = 0u;
     static constexpr uint8_t RCX = 1u;
@@ -243,11 +239,11 @@ struct CompactX64Asm {
     static constexpr uint8_t RDI = 7u;
     static constexpr uint8_t R8  = 8u;
 
-    static constexpr uint8_t CC_E  = 0x84u; // jz / je
-    static constexpr uint8_t CC_NE = 0x85u; // jnz / jne
-    static constexpr uint8_t CC_AE = 0x83u; // jae / jnb (unsigned >=)
-    static constexpr uint8_t CC_LE = 0x8Eu; // jle (signed <=)
-    static constexpr uint8_t CC_G  = 0x8Fu; // jg  (signed >)
+    static constexpr uint8_t CC_E  = 0x84u;
+    static constexpr uint8_t CC_NE = 0x85u;
+    static constexpr uint8_t CC_AE = 0x83u;
+    static constexpr uint8_t CC_LE = 0x8Eu;
+    static constexpr uint8_t CC_G  = 0x8Fu;
 
     struct Fixup {
         size_t   disp32_off;
@@ -343,7 +339,7 @@ struct CompactX64Asm {
         return true;
     }
 
-    // Emits REX (if needed) + op + ModRM + disp for base in {RAX,RCX,RDX,RBX,RSI,RDI,R8} (never RSP/RBP)
+    // Base must be in {RAX,RCX,RDX,RBX,RSI,RDI,R8} (never RSP/RBP).
     void EmitRmDisp(bool rex_w, uint8_t op, uint8_t reg_field, uint8_t base, int32_t disp) {
         const uint8_t rex = static_cast<uint8_t>(
             (rex_w ? 0x48u : 0x40u) | ((reg_field >> 3) << 2) | (base >> 3));
@@ -396,23 +392,23 @@ struct CompactX64Asm {
     }
 
     void EmitPrologue() {
-        B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // endbr64 (4)
-        B(0x53u);                      // push rbx (5)
-        B(0x56u);                      // push rsi (6)
-        B(0x57u);                      // push rdi (7)
-        B(0x48u, 0x83u, 0xECu, 0x20u); // sub rsp, 0x20 (11)
-        B(0x48u, 0x89u, 0xD3u);        // mov rbx, rdx (scope)
-        B(0x31u, 0xF6u);               // xor esi, esi
-        B(0x31u, 0xFFu);               // xor edi, edi
+        B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu);
+        B(0x53u);
+        B(0x56u);
+        B(0x57u);
+        B(0x48u, 0x83u, 0xECu, 0x20u);
+        B(0x48u, 0x89u, 0xD3u);
+        B(0x31u, 0xF6u);
+        B(0x31u, 0xFFu);
     }
 
     void EmitEpilogue() {
-        B(0x48u, 0x83u, 0xC4u, 0x20u); // add rsp, 0x20
-        B(0x5Fu);                      // pop rdi
-        B(0x5Eu);                      // pop rsi
-        B(0x5Bu);                      // pop rbx
-        B(0xC3u);                      // ret
+        B(0x48u, 0x83u, 0xC4u, 0x20u);
+        B(0x5Fu);
+        B(0x5Eu);
+        B(0x5Bu);
+        B(0xC3u);
     }
 };
 
-} // namespace ckit::jit
+}

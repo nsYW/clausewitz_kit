@@ -41,16 +41,15 @@ ckit::ir::JitTrigFn CompileTriggerToX64(const ckit::ir::MicroOp* ops, uint32_t c
 using JitFixedMulI64Fn = int64_t(__fastcall*)(int64_t a, int64_t b);
 JitFixedMulI64Fn CompileFixedMulScaleI64(int64_t scale = 100000LL);
 
-// Clausewitz CScriptedValueFormula::Evaluate x86-64 Micro-JIT (W^X PAGE_EXECUTE_READ sealed)
 struct FormulaNodeDesc {
     uintptr_t node_ptr     = 0;
-    uintptr_t trigger_fn   = 0;       // devirtualized node->vtable[3](node, scope)
+    uintptr_t trigger_fn   = 0;
     bool      mul_is_const = false;
-    int64_t   mul_const    = 100000;  // fixed-point *100000 (100000 == 1.0 -> elided)
-    uintptr_t mul_sv_ptr   = 0;       // node + 0x58
+    int64_t   mul_const    = 100000;
+    uintptr_t mul_sv_ptr   = 0;
     bool      add_is_const = false;
-    int64_t   add_const    = 0;       // fixed-point *100000 (0 -> elided)
-    uintptr_t add_sv_ptr   = 0;       // node + 0x128
+    int64_t   add_const    = 0;
+    uintptr_t add_sv_ptr   = 0;
 };
 
 struct FormulaDesc {
@@ -65,63 +64,57 @@ struct FormulaDesc {
 using JitFormulaFn = int64_t*(__fastcall*)(const void* this_formula, int64_t* out_val, void* scope_ctx);
 JitFormulaFn CompileFormulaToX64(const FormulaDesc& desc);
 
-// Clausewitz CAndTrigger/CNorTrigger/COrTrigger::Evaluate x86-64 Micro-JIT (W^X PAGE_EXECUTE_READ)
 enum class TrigBoolMode : uint8_t {
-    And = 0, // fail on !eval && !opt -> return 0; default 1
-    Nor = 1, // fail on  eval && !opt -> return 0; default 1
-    Or  = 2  // pass on  eval && !opt -> return 1; default 0
+    And = 0,
+    Nor = 1,
+    Or  = 2
 };
 
 enum class BoolTriggerInlineKind : uint8_t {
     None          = 0,
-    IsCountryType = 1 // Inline CIsCountryTypeTrigger: GetCountry(scope)->type(+env->country_type_off) == inline_imm64
+    IsCountryType = 1
 };
 
 struct TriggerJitRuntimeEnv {
-    uintptr_t is_country_type_v3_va   = 0;     // CIsCountryTypeTrigger::Evaluate (vtable[3])
-    uintptr_t get_country_fn_va       = 0;     // CEventScope::GetCountry
-    uintptr_t country_pool_slot_va    = 0;     // &g_CountryPool
-    uintptr_t null_country_slot_va    = 0;     // &g_NullCountry
-    uint32_t  country_type_off        = 0u;    // Game-specific country type field offset (0 = fail-closed)
-    uint32_t  country_id_off          = 0x20u; // Object ID field offset on country instance
-    uint32_t  scope_type_off          = 0x08u; // Scope type/bits field offset on CEventScope
-    uint32_t  scope_id_off            = 0x10u; // Scope object ID field offset on CEventScope
-    uint32_t  scope_dptr_off          = 0x1Cu; // Cached object pointer offset on CEventScope
-    uint32_t  scope_isvalid_vslot_off = 0x38u; // Vtable byte offset for CEventScope::IsValid
-    uint32_t  pool_entries_off        = 0x18u; // Pool entry array pointer offset
-    uint32_t  pool_cap_off            = 0x20u; // Pool capacity field offset
+    uintptr_t is_country_type_v3_va   = 0;
+    uintptr_t get_country_fn_va       = 0;
+    uintptr_t country_pool_slot_va    = 0;
+    uintptr_t null_country_slot_va    = 0;
+    uint32_t  country_type_off        = 0u;
+    uint32_t  country_id_off          = 0x20u;
+    uint32_t  scope_type_off          = 0x08u;
+    uint32_t  scope_id_off            = 0x10u;
+    uint32_t  scope_dptr_off          = 0x1Cu;
+    uint32_t  scope_isvalid_vslot_off = 0x38u;
+    uint32_t  pool_entries_off        = 0x18u;
+    uint32_t  pool_cap_off            = 0x20u;
 };
 
 struct BoolTriggerChildDesc {
     uintptr_t             child_ptr     = 0;
-    uintptr_t             eval_fn       = 0; // vtable[3]: uint8_t(__fastcall*)(const void* child, void* scope)
-    uintptr_t             opt_fn        = 0; // vtable[2]: uint8_t(__fastcall*)(const void* child), or 0 if always required
-    bool                  invert        = false; // invert child boolean result (e.g. scripted_trigger = no / NOT)
+    uintptr_t             eval_fn       = 0;
+    uintptr_t             opt_fn        = 0;
+    bool                  invert        = false;
     BoolTriggerInlineKind inline_kind   = BoolTriggerInlineKind::None;
-    uint64_t              scope_mask    = 0; // If non-zero: inline (scope->bits & scope_mask) != 0 + lazy scope->IsValid() before eval_fn
-    uintptr_t             v23_fallback  = 0; // Optional CheckScope (v[23]) fallback when scope_mask or scope->IsValid() fails
-    uint64_t              inline_imm64  = 0; // Compile-time leaf operand for inline trigger evaluation
-    // Additive trailing fields for Smith's-rule optimal short-circuit reordering:
-    bool                  is_pure               = false; // True when child is proven read-only & order-independent
-    uint16_t              fail_prob_q16         = 0u;    // Optional profiled P(false) in [1..65535]; 0 = static default (0.5)
-    uint32_t              est_cost              = 0u;    // Optional profiled/static cost weight; 0 = static tier estimate
-    bool                  fail_prob_post_invert = false; // If false (default), fail_prob_q16 is pre-invert raw P(false)
+    uint64_t              scope_mask    = 0;
+    uintptr_t             v23_fallback  = 0;
+    uint64_t              inline_imm64  = 0;
+    bool                  is_pure               = false;
+    uint16_t              fail_prob_q16         = 0u;
+    uint32_t              est_cost              = 0u;
+    bool                  fail_prob_post_invert = false;
 };
 
-// Optional empirical correlation profile over contiguous child runs.
-// Bit i of cont_masks[t] == 1 iff child i continued evaluation (did NOT short-circuit) on sample t.
 struct CorrelatedTriggerProfile {
     const uint64_t* cont_masks      = nullptr;
     uint32_t        sample_count    = 0u;
     uint32_t        shrinkage_kappa = 4u;
 };
 
-// Reorders maximal contiguous runs of pure children using Smith's rule; preserves impure boundaries.
 void SortPureTriggerChildrenSmith(BoolTriggerChildDesc* children,
                                   uint32_t count,
                                   TrigBoolMode mode = TrigBoolMode::And) noexcept;
 
-// Correlated short-circuit reordering over maximal contiguous pure runs (SOS DP for r<=12, greedy for r<=64).
 void SortPureTriggerChildrenCorrelated(BoolTriggerChildDesc* children,
                                        uint32_t count,
                                        TrigBoolMode mode = TrigBoolMode::And,
@@ -139,7 +132,6 @@ JitBoolTriggerFn CompileBoolTriggerToX64(const BoolTriggerChildDesc* children,
                                          const TriggerJitRuntimeEnv* env,
                                          const CorrelatedTriggerProfile* profile);
 
-// Compiles an adaptive Decision DAG to W^X x86-64; root_node == 0xFFFFu auto-detects the unique root.
 JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
                                          uint32_t dag_count,
                                          const BoolTriggerChildDesc* leaves,
@@ -147,8 +139,6 @@ JitBoolTriggerFn CompileDecisionDagToX64(const eng::algo::DecisionDagNode* dag,
                                          const TriggerJitRuntimeEnv* env = nullptr,
                                          uint16_t root_node = 0xFFFFu);
 
-// Optional anchor VA for near-range W^X dual-mapped JIT slabs (enables 5-byte E8 rel32 direct calls
-// whenever target host functions fall within +/-2 GiB of the slab RX view).
 void      SetJitCodeAnchor(uintptr_t anchor_va) noexcept;
 uintptr_t GetJitCodeAnchor() noexcept;
 
@@ -162,7 +152,6 @@ bool     NeedsIntelJccErratumPad() noexcept;
 
 uint32_t GetJitCodeProtectionForTest(const void* fn_ptr);
 
-// Reusable header-only x86-64 code emitter with hot/cold split & Intel JCC erratum padding.
 struct X64Emitter {
     struct HcFixup {
         bool   from_cold  = false;
@@ -400,12 +389,11 @@ struct X64Emitter {
 
 using X64Buf = X64Emitter;
 
-} // namespace ckit::jit
+}
 
 namespace ck {
 using ckit::jit::X64Emitter;
 using X64Buf = ckit::jit::X64Emitter;
 using ckit::jit::NeedsIntelJccErratumPad;
-} // namespace ck
-
+}
 

@@ -1,5 +1,4 @@
 #pragma once
-// Bit-exact RFC-1321 MD5 block compression & 4x-ILP MurmurHash3_x86_32.
 
 #include <bit>
 #include <cstddef>
@@ -85,8 +84,7 @@ inline void Md5TransformFast(uint32_t state[4], const uint8_t block[64]) noexcep
     return h;
 }
 
-// Identity mod 2^32: (rotl(h1 ^ k, 13) + 0xFADDAF14u) * 5u == rotl(h1 ^ k, 13) * 5u + 0xE6546B64u.
-// carry packs up to 3 tail bytes in bits [31:8] and count (0..3) in bits [1:0].
+// Mod 2^32 identity: (rotl(h1 ^ k, 13) + 0xFADDAF14u) * 5u == rotl(h1 ^ k, 13) * 5u + 0xE6546B64u.
 inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
                                         uint32_t* carry_ptr,
                                         const uint8_t* data,
@@ -215,4 +213,4 @@ inline void MurmurHash3_32_StreamUpdate(uint32_t* h1_ptr,
     return MurmurHash3_32_Fmix(h1);
 }
 
-} // namespace ckit::crypto
+}

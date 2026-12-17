@@ -160,10 +160,7 @@ void SolveTable(const sig_engine::PeView& pe_in,
     LARGE_INTEGER t0a{}, t0b{};
     QueryPerformanceCounter(&t0a);
 
-    // Strictly preserve pe_in.allow_parallel: live DLL injection runs inside DllMain under the
-    // Windows OS Loader Lock where spawning std::thread workers causes a 100% deterministic deadlock.
-    // Single-pass unified code indexing still collapses cold solves while staying strictly single-threaded
-    // whenever pe_in.allow_parallel is false.
+    // Preserve pe_in.allow_parallel: live DllMain injection runs under Loader Lock where std::thread deadlocks.
     const bool needs_code_index =
         (v.rip_xref_count > 0u && v.rip_xref_descs != nullptr) ||
         (v.iat_thunk_count > 0u && v.iat_thunk_descs != nullptr) ||
