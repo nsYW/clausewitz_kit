@@ -226,7 +226,7 @@ bool ComputeMemEa(const ExecState& st,
 bool ReadCodeOrRdata(const sig_engine::PeView& pe, uint64_t va, size_t width, uint64_t& out_val) {
     if (va < pe.ptr_base) return false;
     const uint64_t rel = va - pe.ptr_base;
-    if (rel + width > pe.size_of_image) return false;
+    if (rel > pe.size_of_image || width > pe.size_of_image - rel) return false;
     const uint32_t rva = static_cast<uint32_t>(rel);
     if (!pe.IsTextRva(rva, width) && !pe.IsRdataRva(rva, width)) return false;
     const uint8_t* p = pe.RvaToPtr(rva, width);
@@ -261,7 +261,7 @@ bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
     const char* anchor = cfg.anchor_keyword;
     const size_t anchor_len = std::strlen(anchor) + 1u;
 
-    if (d_len < anchor_len + 16u) return false;
+    if (anchor_len > d_len || d_len - anchor_len < 16u) return false;
 
     uint32_t anchor_off = 0;
     uint32_t stride = 0;
@@ -277,9 +277,10 @@ bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
             if (anchor_id > 0 && anchor_id < cfg.max_token_id) {
                 const uint32_t cand_off = static_cast<uint32_t>((hit - 4) - d_ptr);
                 const uint32_t next_id = anchor_id + 1u;
-                const uint32_t search_lim = (cand_off + cfg.max_stride < d_len - 4u)
+                const uint32_t max_off = d_len - 4u;
+                const uint32_t search_lim = (cand_off <= max_off && cfg.max_stride < max_off - cand_off)
                     ? (cand_off + cfg.max_stride)
-                    : (d_len - 4u);
+                    : max_off;
                 uint32_t cand_stride = 0;
                 for (uint32_t pos = cand_off + 8u; pos <= search_lim; pos += 4u) {
                     uint32_t v = 0;
@@ -287,12 +288,13 @@ bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
                     if (v == next_id) {
                         uint32_t dummy_id = 0;
                         size_t dummy_len = 0;
-                        const size_t max_nlen = std::min<size_t>(64u, (d_len > pos + 4u) ? (d_len - pos - 4u) : 0u);
+                        const size_t max_nlen = std::min<size_t>(64u, static_cast<size_t>(max_off - pos));
                         if (IsValidTokenEntry(d_ptr + pos, max_nlen, cfg.max_token_id, dummy_id, dummy_len)) {
                             cand_stride = pos - cand_off;
                             break;
                         }
                     }
+                    if (pos > search_lim - 4u) break;
                 }
                 if (cand_stride >= cfg.min_stride && cand_stride <= cfg.max_stride) {
                     anchor_off = cand_off;
@@ -317,7 +319,7 @@ bool DiscoverStaticTokenTableInSection(const sig_engine::PeSection& sec,
     }
 
     uint32_t end_off = anchor_off;
-    while (end_off + stride <= d_len) {
+    while (end_off <= d_len && stride <= d_len - end_off) {
         uint32_t cid = 0;
         size_t clen = 0;
         if (IsValidTokenEntry(d_ptr + end_off, stride - 4u, cfg.max_token_id, cid, clen)) {

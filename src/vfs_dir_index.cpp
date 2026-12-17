@@ -586,9 +586,8 @@ bool VfsDirectoryIndex::build_from_roots(
 
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
-    frozen_.store(false, std::memory_order_release);
-    dirty_.store(false, std::memory_order_release);
-    has_invalidations_.store(false, std::memory_order_release);
+    frozen_.store(false, std::memory_order_seq_cst);
+    drain_frozen_readers();
 
     entries_           = std::move(new_entries);
     dir_children_      = std::move(new_dir_children);
@@ -598,6 +597,8 @@ bool VfsDirectoryIndex::build_from_roots(
     indexed_files_     = file_count;
     indexed_dirs_      = dir_count;
     has_roots_         = (valid_roots > 0u || root_dirs.empty());
+    dirty_.store(false, std::memory_order_release);
+    has_invalidations_.store(false, std::memory_order_release);
 
     return root_dirs.empty() || valid_roots > 0u;
 }
@@ -670,6 +671,19 @@ VfsLookupResult VfsDirectoryIndex::query_unlocked(
     return out.is_dir ? VfsLookupResult::HitDir : VfsLookupResult::HitFile;
 }
 
+void VfsDirectoryIndex::drain_frozen_readers() const noexcept {
+    uint32_t spins = 0u;
+    while (active_frozen_readers_.load(std::memory_order_acquire) != 0u) {
+        if (++spins < 1024u) {
+            YieldProcessor();
+        } else if (spins < 1040u) {
+            SwitchToThread();
+        } else {
+            Sleep(1u);
+        }
+    }
+}
+
 VfsLookupResult VfsDirectoryIndex::query(
     std::string_view rel_path, VfsEntryMeta& out) const noexcept {
     if (dirty_.load(std::memory_order_acquire)) {
@@ -679,7 +693,19 @@ VfsLookupResult VfsDirectoryIndex::query(
 
     if (frozen_.load(std::memory_order_acquire) &&
         !has_invalidations_.load(std::memory_order_acquire)) {
-        return query_unlocked(rel_path, out, false);
+        active_frozen_readers_.fetch_add(1u, std::memory_order_seq_cst);
+        if (frozen_.load(std::memory_order_acquire) &&
+            !has_invalidations_.load(std::memory_order_acquire) &&
+            !dirty_.load(std::memory_order_acquire)) {
+            struct FrozenReaderGuard {
+                std::atomic<uint32_t>& cnt;
+                ~FrozenReaderGuard() noexcept {
+                    cnt.fetch_sub(1u, std::memory_order_release);
+                }
+            } guard{active_frozen_readers_};
+            return query_unlocked(rel_path, out, false);
+        }
+        active_frozen_readers_.fetch_sub(1u, std::memory_order_release);
     }
 
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
@@ -730,7 +756,19 @@ VfsLookupResult VfsDirectoryIndex::list_directory(
 
     if (frozen_.load(std::memory_order_acquire) &&
         !has_invalidations_.load(std::memory_order_acquire)) {
-        return list_directory_unlocked(rel_dir, out, false);
+        active_frozen_readers_.fetch_add(1u, std::memory_order_seq_cst);
+        if (frozen_.load(std::memory_order_acquire) &&
+            !has_invalidations_.load(std::memory_order_acquire) &&
+            !dirty_.load(std::memory_order_acquire)) {
+            struct FrozenReaderGuard {
+                std::atomic<uint32_t>& cnt;
+                ~FrozenReaderGuard() noexcept {
+                    cnt.fetch_sub(1u, std::memory_order_release);
+                }
+            } guard{active_frozen_readers_};
+            return list_directory_unlocked(rel_dir, out, false);
+        }
+        active_frozen_readers_.fetch_sub(1u, std::memory_order_release);
     }
 
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
@@ -783,9 +821,8 @@ void VfsDirectoryIndex::mark_dirty() noexcept {
 void VfsDirectoryIndex::clear() noexcept {
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
-    frozen_.store(false, std::memory_order_release);
-    dirty_.store(false, std::memory_order_release);
-    has_invalidations_.store(false, std::memory_order_release);
+    frozen_.store(false, std::memory_order_seq_cst);
+    drain_frozen_readers();
     entries_.clear();
     dir_children_.clear();
     excluded_prefixes_.clear();
@@ -794,6 +831,8 @@ void VfsDirectoryIndex::clear() noexcept {
     has_roots_     = false;
     indexed_files_ = 0u;
     indexed_dirs_  = 0u;
+    dirty_.store(false, std::memory_order_release);
+    has_invalidations_.store(false, std::memory_order_release);
 }
 
 VfsDirectoryIndexStats VfsDirectoryIndex::stats() const noexcept {

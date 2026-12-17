@@ -108,7 +108,6 @@ public:
     [[nodiscard]] bool is_worker_running() const noexcept;
 
 private:
-    eng::save::AsyncCommitSpool spool_;
     std::atomic<uint64_t>       total_calls_{0u};
     std::atomic<uint64_t>       sp_local_calls_{0u};
     std::atomic<uint64_t>       mp_local_calls_{0u};
@@ -116,6 +115,7 @@ private:
     std::atomic<uint64_t>       last_serialize_us_{0u};
     std::atomic<uint64_t>       last_entities_count_{0u};
     std::atomic<uint64_t>       last_zip_bytes_{0u};
+    eng::save::AsyncCommitSpool spool_;
 };
 
 } // namespace ckit::save

@@ -125,6 +125,7 @@ private:
         std::string_view rel_path, VfsEntryMeta& out, bool check_invalidations) const noexcept;
     [[nodiscard]] VfsLookupResult list_directory_unlocked(
         std::string_view rel_dir, std::vector<VfsDirChild>& out, bool check_invalidations) const;
+    void drain_frozen_readers() const noexcept;
 
     mutable void*            srw_storage_ = nullptr;
     EntryMap                 entries_;
@@ -139,6 +140,7 @@ private:
     alignas(64) std::atomic<bool>             frozen_{false};
     std::atomic<bool>                         dirty_{false};
     std::atomic<bool>                         has_invalidations_{false};
+    mutable std::atomic<uint32_t>             active_frozen_readers_{0u};
 
     alignas(64) mutable std::atomic<uint64_t> hits_{0u};
     alignas(64) mutable std::atomic<uint64_t> definite_negatives_{0u};

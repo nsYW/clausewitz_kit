@@ -29,6 +29,14 @@ class GeoSemiJoinIndex {
     static constexpr uint32_t kCacheMask  = CacheSz - 1u;
     static constexpr uint32_t kCacheShift = 64u - static_cast<uint32_t>(std::countr_zero(CacheSz));
 
+    struct ScopedSrwExclusive {
+        SRWLOCK* lock;
+        explicit ScopedSrwExclusive(SRWLOCK* l) noexcept : lock(l) { AcquireSRWLockExclusive(lock); }
+        ~ScopedSrwExclusive() noexcept { ReleaseSRWLockExclusive(lock); }
+        ScopedSrwExclusive(const ScopedSrwExclusive&) = delete;
+        ScopedSrwExclusive& operator=(const ScopedSrwExclusive&) = delete;
+    };
+
     struct ListSlot {
         std::atomic<uintptr_t>      trig_ptr{0};
         const std::vector<int32_t>* list_ptr = nullptr;
@@ -86,19 +94,20 @@ public:
                 return (status == 1u) ? list_ptr : nullptr;
             }
             const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> kCacheShift) & kCacheMask;
-            AcquireSRWLockExclusive(&cache_lock);
-            for (uint32_t p = 0; p < 8u; ++p) {
-                ListSlot& s = cache[(s0 + p) & kCacheMask];
-                const uintptr_t cur = s.trig_ptr.load(std::memory_order_relaxed);
-                if (cur == 0u) {
-                    s.list_ptr = list_ptr;
-                    s.status   = status;
-                    s.trig_ptr.store(key, std::memory_order_release);
-                    break;
+            {
+                ScopedSrwExclusive lk(&cache_lock);
+                for (uint32_t p = 0; p < 8u; ++p) {
+                    ListSlot& s = cache[(s0 + p) & kCacheMask];
+                    const uintptr_t cur = s.trig_ptr.load(std::memory_order_relaxed);
+                    if (cur == 0u) {
+                        s.list_ptr = list_ptr;
+                        s.status   = status;
+                        s.trig_ptr.store(key, std::memory_order_release);
+                        break;
+                    }
+                    if (cur == key) break;
                 }
-                if (cur == key) break;
             }
-            ReleaseSRWLockExclusive(&cache_lock);
             return (status == 1u) ? list_ptr : nullptr;
         }
 
@@ -107,7 +116,7 @@ public:
             if (key == 0u) return nullptr;
             const uint32_t s0 = static_cast<uint32_t>((key * 0x9E3779B97F4A7C15ULL) >> kCacheShift) & kCacheMask;
             const std::vector<int32_t>* pub = nullptr;
-            AcquireSRWLockExclusive(&cache_lock);
+            ScopedSrwExclusive lk(&cache_lock);
             for (uint32_t p = 0; p < 8u; ++p) {
                 ListSlot& s = cache[(s0 + p) & kCacheMask];
                 const uintptr_t cur = s.trig_ptr.load(std::memory_order_relaxed);
@@ -116,7 +125,6 @@ public:
                         out_exact = (s.status == 1u);
                         pub = s.list_ptr;
                     }
-                    ReleaseSRWLockExclusive(&cache_lock);
                     return pub;
                 }
                 if (cur == 0u) {
@@ -133,11 +141,9 @@ public:
                     s.status   = status;
                     s.trig_ptr.store(key, std::memory_order_release);
                     out_exact = (status == 1u);
-                    ReleaseSRWLockExclusive(&cache_lock);
                     return pub;
                 }
             }
-            ReleaseSRWLockExclusive(&cache_lock);
             return nullptr;
         }
     };
@@ -286,34 +292,36 @@ public:
             return cur;
         }
         std::vector<Snapshot*> to_delete;
-        AcquireSRWLockExclusive(&build_lock_);
-        cur = cur_.load(std::memory_order_relaxed);
-        if (cur && cur->ses_ep == ses_ep && cur->state_ptr == state_ptr &&
-            cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
-            ReleaseSRWLockExclusive(&build_lock_);
-            return cur;
-        }
-        auto* snap = new (std::nothrow) Snapshot();
-        if (!snap) {
-            ReleaseSRWLockExclusive(&build_lock_);
-            return nullptr;
-        }
-        snap->ses_ep    = ses_ep;
-        snap->state_ptr = state_ptr;
-        snap->items_ptr = items_ptr;
-        snap->items_cnt = items_cnt;
-        builder(*snap);
-        cur_.store(snap, std::memory_order_seq_cst);
-        if (cur) retired_.push_back(cur);
-        if (!retired_.empty() && HasNoActiveReaders()) {
-            FlushProcessWriteBuffers();
-            if (HasNoActiveReaders()) {
-                to_delete.swap(retired_);
+        Snapshot* raw_snap = nullptr;
+        {
+            ScopedSrwExclusive lk(&build_lock_);
+            cur = cur_.load(std::memory_order_relaxed);
+            if (cur && cur->ses_ep == ses_ep && cur->state_ptr == state_ptr &&
+                cur->items_ptr == items_ptr && cur->items_cnt == items_cnt) {
+                return cur;
+            }
+            std::unique_ptr<Snapshot> snap(new (std::nothrow) Snapshot());
+            if (!snap) {
+                return nullptr;
+            }
+            snap->ses_ep    = ses_ep;
+            snap->state_ptr = state_ptr;
+            snap->items_ptr = items_ptr;
+            snap->items_cnt = items_cnt;
+            builder(*snap);
+            if (cur) retired_.reserve(retired_.size() + 1u);
+            raw_snap = snap.release();
+            cur_.store(raw_snap, std::memory_order_seq_cst);
+            if (cur) retired_.push_back(cur);
+            if (!retired_.empty() && HasNoActiveReaders()) {
+                FlushProcessWriteBuffers();
+                if (HasNoActiveReaders()) {
+                    to_delete.swap(retired_);
+                }
             }
         }
-        ReleaseSRWLockExclusive(&build_lock_);
         for (Snapshot* p : to_delete) delete p;
-        return snap;
+        return raw_snap;
     }
 
     template <typename BuildFn>
@@ -342,15 +350,16 @@ public:
             return;
         }
         std::vector<Snapshot*> to_delete;
-        AcquireSRWLockExclusive(&build_lock_);
-        Snapshot* cur = cur_.exchange(nullptr, std::memory_order_seq_cst);
-        if (cur) retired_.push_back(cur);
-        DrainActiveReaders();
-        FlushProcessWriteBuffers();
-        if (HasNoActiveReaders()) {
-            to_delete.swap(retired_);
+        {
+            ScopedSrwExclusive lk(&build_lock_);
+            Snapshot* cur = cur_.exchange(nullptr, std::memory_order_seq_cst);
+            if (cur) retired_.push_back(cur);
+            DrainActiveReaders();
+            FlushProcessWriteBuffers();
+            if (HasNoActiveReaders()) {
+                to_delete.swap(retired_);
+            }
         }
-        ReleaseSRWLockExclusive(&build_lock_);
         for (Snapshot* p : to_delete) delete p;
     }
 };

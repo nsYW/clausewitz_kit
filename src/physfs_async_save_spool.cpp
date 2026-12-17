@@ -263,7 +263,7 @@ bool HookPhysfsExport(const char* name, void* target, void* detour, FnT& out_ori
     const size_t near_len = sig_x64::AutoComputeNearLen(bytes, sizeof(bytes), 5u);
     if (near_len >= 5u && near_len <= 24u) {
         const size_t abs_len = sig_x64::AutoComputeNearLen(bytes, sizeof(bytes), 14u);
-        if (eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 14u,
+        if (eng::patch::InstallInlineAuto(name, addr, near_len, abs_len,
                                           detour, reinterpret_cast<void**>(&out_orig)) &&
             out_orig != nullptr) {
             return true;

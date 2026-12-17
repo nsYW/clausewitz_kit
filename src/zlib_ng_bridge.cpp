@@ -248,7 +248,7 @@ uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs, const ZlibBr
         const size_t abs_len  = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(target), 24, 14);
         if (near_len < 5u) return false;
         void* orig = nullptr;
-        if (!perf_hook::InstallInlineAuto(name, target, near_len, abs_len ? abs_len : 14u, detour, &orig)) {
+        if (!perf_hook::InstallInlineAuto(name, target, near_len, abs_len, detour, &orig)) {
             return false;
         }
         *orig_out = orig;
@@ -302,26 +302,25 @@ uint32_t InstallZlibNgBridgeHooks(const ZlibTargetAddresses& addrs, const ZlibBr
 
     auto hook_pure_replace = [&](const char* name, uintptr_t target, void* detour) -> bool {
         if (!target) return false;
-        // Try standard trampoline hook first if prologue is RIP-free.
         const size_t near_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(target), 24, 5);
         if (near_len >= 5u) {
             const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(target), 24, 14);
             void* dummy_orig = nullptr;
-            if (perf_hook::InstallInlineAuto(name, target, near_len, abs_len ? abs_len : 14u, detour, &dummy_orig)) {
+            if (perf_hook::InstallInlineAuto(name, target, near_len, abs_len, detour, &dummy_orig)) {
                 ++count;
                 return true;
             }
         }
-        // Pure-replacement fallback (never calls original, e.g. crc32_little with RIP-rel LEA in prologue):
-        // decode instruction boundary >= 5B ignoring RIP-rel, emit 14B near relay stub, patch 5B near jmp!
         const auto* code = reinterpret_cast<const uint8_t*>(target);
-        size_t patch_len = 0u;
-        while (patch_len < 5u && patch_len < 24u) {
+        const size_t cet_off = sig_x64::ResolveCetSafePatchOffset(code, 24u);
+        const size_t min_patch_len = cet_off + 5u;
+        size_t patch_len = cet_off;
+        while (patch_len < min_patch_len && patch_len < 24u) {
             const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + patch_len, 24u - patch_len);
             if (ins.len == 0u || ins.is_branch_or_call) return false;
             patch_len += ins.len;
         }
-        if (patch_len < 5u || patch_len > 24u) return false;
+        if (patch_len < min_patch_len || patch_len > 24u) return false;
         bool is_near = false;
         void* stub = perf_hook::AllocNearStubForAnchor(target, 16u, &is_near);
         if (!stub || !is_near) {

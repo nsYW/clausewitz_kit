@@ -44,7 +44,9 @@ struct TickCadenceConfig {
 class TickCadenceTracker {
 public:
     TickCadenceTracker() noexcept = default;
-    explicit TickCadenceTracker(const TickCadenceConfig& cfg) noexcept : cfg_(cfg) {}
+    explicit TickCadenceTracker(const TickCadenceConfig& cfg) noexcept {
+        Configure(cfg);
+    }
 
     void Configure(const TickCadenceConfig& cfg) noexcept {
         cfg_ = cfg;

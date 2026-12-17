@@ -425,6 +425,7 @@ public:
 
     void Reset() noexcept {
         dirty_domains_   = 0ULL;
+        in_flush_mask_   = 0ULL;
         depth_           = 0u;
         native_locked_   = 0u;
         coalesced_count_ = 0ULL;
@@ -444,6 +445,7 @@ public:
         d.ctx              = ctx;
         d.is_entity_scoped = 0u;
         d.in_flush         = 0u;
+        in_flush_mask_    &= ~(1ULL << dom_id);
         return true;
     }
 
@@ -455,6 +457,7 @@ public:
         d.ctx              = ctx;
         d.is_entity_scoped = 1u;
         d.in_flush         = 0u;
+        in_flush_mask_    &= ~(1ULL << dom_id);
         std::memset(d.dirty_bits, 0, sizeof(d.dirty_bits));
         return true;
     }
@@ -478,7 +481,7 @@ public:
         if (depth_ == 0u) return;
         --depth_;
         if (depth_ == 0u && dirty_domains_ != 0ULL) {
-            FlushMaskTopoOrder(dirty_domains_);
+            FlushMaskTopoOrder(~0ULL);
         }
     }
 
@@ -486,7 +489,7 @@ public:
         if (dom_id >= kMaxDomains) [[unlikely]] return;
         const uint64_t need = dirty_domains_ & anc_mask_[dom_id];
         if (need == 0ULL) [[likely]] return;
-        FlushMaskTopoOrder(need);
+        FlushMaskTopoOrder(anc_mask_[dom_id]);
     }
 
     __forceinline bool TryCoalesce(uint32_t dom_id, uint32_t entity_id = 0xFFFFFFFFu) noexcept {
@@ -503,14 +506,15 @@ public:
         return true;
     }
 
-    void FlushMaskTopoOrder(uint64_t mask) noexcept {
-        mask &= dirty_domains_;
-        while (mask != 0ULL) {
-            const uint32_t id = static_cast<uint32_t>(std::countr_zero(mask));
-            mask &= (mask - 1ULL);
+    void FlushMaskTopoOrder(uint64_t allowed_mask) noexcept {
+        for (;;) {
+            const uint64_t pending = dirty_domains_ & allowed_mask & ~in_flush_mask_;
+            if (pending == 0ULL) break;
+            const uint32_t id = static_cast<uint32_t>(std::countr_zero(pending));
+            const uint64_t bit = (1ULL << id);
             Domain& d = domains_[id];
-            if (d.in_flush != 0u) continue;
-            dirty_domains_ &= ~(1ULL << id);
+            dirty_domains_ &= ~bit;
+            in_flush_mask_ |= bit;
             d.in_flush = 1u;
             ++flush_count_;
             if (d.is_entity_scoped != 0u && d.entity_flush != nullptr) {
@@ -527,12 +531,13 @@ public:
                 d.global_flush(d.ctx);
             }
             d.in_flush = 0u;
+            in_flush_mask_ &= ~bit;
         }
     }
 
     void FlushAll() noexcept {
         if (dirty_domains_ != 0ULL) {
-            FlushMaskTopoOrder(dirty_domains_);
+            FlushMaskTopoOrder(~0ULL);
         }
     }
 
@@ -571,6 +576,7 @@ public:
 
 private:
     uint64_t                 dirty_domains_   = 0ULL;
+    uint64_t                 in_flush_mask_   = 0ULL;
     uint32_t                 depth_           = 0u;
     uint32_t                 native_locked_   = 0u;
     uint64_t                 coalesced_count_ = 0ULL;

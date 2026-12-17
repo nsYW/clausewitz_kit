@@ -8,7 +8,9 @@ namespace ckit::save {
 SavePipelineBridge::SavePipelineBridge(size_t max_queue_depth) noexcept
     : spool_(max_queue_depth) {}
 
-SavePipelineBridge::~SavePipelineBridge() = default;
+SavePipelineBridge::~SavePipelineBridge() {
+    spool_.shutdown(false);
+}
 
 bool SavePipelineBridge::commit_payload_zip(
     SaveContext                   ctx,

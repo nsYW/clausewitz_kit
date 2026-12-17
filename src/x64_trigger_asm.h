@@ -53,17 +53,22 @@ public:
     static constexpr DWORD  kMaxFuncsPerSlab   = 16384u;
 
     void* Commit(const uint8_t* code_bytes, size_t len, bool is_leaf) {
-        if (!code_bytes || len == 0u) return nullptr;
+        if (!code_bytes || len == 0u || len > SIZE_MAX - 128u) return nullptr;
         AcquireSRWLockExclusive(&lock_);
         size_t aligned = cur_slab_ ? ((cur_slab_->used + 31u) & ~size_t(31u)) : 0u;
-        if (!cur_slab_ || aligned + len > cur_slab_->cap ||
+        if (!cur_slab_ || len > cur_slab_->cap || aligned > cur_slab_->cap - len ||
             (cur_slab_->grow_tbl && cur_slab_->rf_cnt >= cur_slab_->rf_max)) {
-            cur_slab_ = CreateNewSlabLocked(len + 128u);
-            if (!cur_slab_) {
+            Slab* next = CreateNewSlabLocked(len + 128u);
+            if (!next) {
                 ReleaseSRWLockExclusive(&lock_);
                 return nullptr;
             }
+            cur_slab_ = next;
             aligned = (cur_slab_->used + 31u) & ~size_t(31u);
+            if (len > cur_slab_->cap || aligned > cur_slab_->cap - len) {
+                ReleaseSRWLockExclusive(&lock_);
+                return nullptr;
+            }
         }
 
         uint8_t* const rw_dst = cur_slab_->rw_base + aligned;
@@ -163,7 +168,7 @@ private:
     }
 
     Slab* CreateNewSlabLocked(size_t min_bytes) {
-        if (all_slabs_.size() >= kDefaultMaxSlabs) return nullptr;
+        if (all_slabs_.size() >= kDefaultMaxSlabs || min_bytes > SIZE_MAX - 65535u) return nullptr;
         const size_t sz = (min_bytes > kDefaultSlabBytes)
             ? ((min_bytes + 65535u) & ~size_t(65535u))
             : kDefaultSlabBytes;

@@ -15,6 +15,7 @@ namespace ckit::checksum {
 namespace {
 
 static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized");
+static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must be pointer-sized");
 
 constexpr uint64_t kMaxSingleFileBytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB safety cap
 constexpr DWORD    kReadChunkBytes     = 4u * 1024u * 1024u;         // 4 MiB read chunks
@@ -221,6 +222,7 @@ uint32_t ComputeDefaultWorkerCount() noexcept {
 
 DeferredChecksumPipeline::DeferredChecksumPipeline() noexcept {
     InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&srw_storage_));
+    InitializeConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&join_cv_storage_));
 }
 
 DeferredChecksumPipeline::~DeferredChecksumPipeline() noexcept {
@@ -244,7 +246,7 @@ bool DeferredChecksumPipeline::enqueue_file(uint32_t seq_index, std::wstring fil
     }
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
-    if (state_ == PipelineState::Running) {
+    if (state_ != PipelineState::Idle || joining_) {
         return false;
     }
     WorkItem item{};
@@ -266,7 +268,7 @@ bool DeferredChecksumPipeline::enqueue_file(uint32_t seq_index, std::string_view
 bool DeferredChecksumPipeline::enqueue_buffer(uint32_t seq_index, std::vector<uint8_t> bytes) {
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
-    if (state_ == PipelineState::Running) {
+    if (state_ != PipelineState::Idle || joining_) {
         return false;
     }
     WorkItem item{};
@@ -287,7 +289,7 @@ bool DeferredChecksumPipeline::start_async(
 
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
-    if (state_ == PipelineState::Running) {
+    if (state_ == PipelineState::Running || joining_ || !worker_handles_.empty()) {
         return false;
     }
 
@@ -372,20 +374,12 @@ bool DeferredChecksumPipeline::finalize_ordered(ReduceFn reduce_fn) {
         return false;
     }
 
-    std::vector<void*> handles_to_join;
-    {
-        auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
-        ScopedSrwExclusive lk(srw);
-        if (state_ == PipelineState::Idle && !items_.empty()) {
-            return false;
-        }
-        handles_to_join.swap(worker_handles_);
-    }
-
-    join_handles(handles_to_join);
-
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
+    if (state_ == PipelineState::Idle && !items_.empty()) {
+        return false;
+    }
+    join_workers_locked(srw);
 
     const bool cancelled = cancel_requested_.load(std::memory_order_acquire);
     if (cancelled) {
@@ -406,7 +400,6 @@ bool DeferredChecksumPipeline::finalize_ordered(ReduceFn reduce_fn) {
         return false;
     }
 
-    // Strict ascending seq_index reduction guarantees 100% single-thread bit-exactness.
     for (const DigestSlot& slot : slots_) {
         reduce_fn(slot.seq_index, slot.digest, slot.digest_len);
     }
@@ -416,27 +409,22 @@ bool DeferredChecksumPipeline::finalize_ordered(ReduceFn reduce_fn) {
 void DeferredChecksumPipeline::cancel_and_join() noexcept {
     cancel_requested_.store(true, std::memory_order_release);
 
-    std::vector<void*> handles_to_join;
-    {
-        auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
-        ScopedSrwExclusive lk(srw);
-        handles_to_join.swap(worker_handles_);
-    }
-
-    join_handles(handles_to_join);
-
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
+    cancel_requested_.store(true, std::memory_order_release);
+    join_workers_locked(srw);
     if (state_ == PipelineState::Running) {
         state_ = PipelineState::Cancelled;
     }
 }
 
 void DeferredChecksumPipeline::reset() noexcept {
-    cancel_and_join();
+    cancel_requested_.store(true, std::memory_order_release);
 
     auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     ScopedSrwExclusive lk(srw);
+    cancel_requested_.store(true, std::memory_order_release);
+    join_workers_locked(srw);
     state_ = PipelineState::Idle;
     items_.clear();
     slots_.clear();
@@ -569,6 +557,28 @@ void DeferredChecksumPipeline::join_handles(std::vector<void*>& handles) noexcep
         offset += static_cast<size_t>(batch);
     }
     handles.clear();
+}
+
+void DeferredChecksumPipeline::join_workers_locked(void* srw_ptr) noexcept {
+    auto* srw = static_cast<SRWLOCK*>(srw_ptr);
+    auto* cv  = reinterpret_cast<CONDITION_VARIABLE*>(&join_cv_storage_);
+    for (;;) {
+        if (joining_) {
+            SleepConditionVariableSRW(cv, srw, INFINITE, 0u);
+            continue;
+        }
+        if (worker_handles_.empty()) {
+            return;
+        }
+        std::vector<void*> handles_to_join;
+        handles_to_join.swap(worker_handles_);
+        joining_ = true;
+        ReleaseSRWLockExclusive(srw);
+        join_handles(handles_to_join);
+        AcquireSRWLockExclusive(srw);
+        joining_ = false;
+        WakeAllConditionVariable(cv);
+    }
 }
 
 unsigned long __stdcall DeferredChecksumPipeline::WorkerThreadProc(void* param) {

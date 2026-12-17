@@ -96,13 +96,16 @@ private:
     void worker_loop() noexcept;
     void pool_coordinator_loop() noexcept;
     void join_handles(std::vector<void*>& handles) noexcept;
+    void join_workers_locked(void* srw_ptr) noexcept;
 
     static unsigned long __stdcall WorkerThreadProc(void* param);
     static unsigned long __stdcall PoolCoordinatorProc(void* param);
     static void PoolIndexedCallback(void* ctx, int32_t index, std::atomic<int32_t>* cancel_flag);
 
-    mutable void*                srw_storage_ = nullptr;
-    PipelineState                state_       = PipelineState::Idle;
+    mutable void*                srw_storage_     = nullptr;
+    void*                        join_cv_storage_ = nullptr;
+    PipelineState                state_           = PipelineState::Idle;
+    bool                         joining_         = false;
     std::vector<WorkItem>        items_;
     std::vector<DigestSlot>      slots_;
     std::vector<void*>           worker_handles_;

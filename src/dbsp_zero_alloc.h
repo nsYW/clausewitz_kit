@@ -1,13 +1,4 @@
 #pragma once
-// Zero-allocation closed-source DBSP (Database Stream Processing) incremental view engine.
-// Fixes P0-7 (eliminates O(N log N) full-table re-sort in DbspBilinearDeltaJoin) with:
-//   1. TlsDeltaBumpLog<T, Cap>        : ~5ns lock-free delta capture with fail-closed overflow latch
-//   2. ConsolidateDeltasInPlace       : deterministic canonical (key, val) reduction & weight==0 annihilation
-//   3. FlatIndexedZSet                : open-addressed hash + intrusive bucket chains + O(1) freelist (0 heap allocs)
-//   4. DbspBilinearJoinZeroAlloc      : exact O(|dA|*degB + |dB|*degA) 2-term formula (dA |><| B_old) + (A_new |><| dB)
-//   5. ClosedSourceIvmGuard           : SeqLock + container fingerprint guard for fail-closed black-box safety
-//   6. DbspBitMatrix3And<MaxN>        : O(1) incremental 3-plane bit-matrix intersection (HOI4 TradeEligibleScan)
-
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -214,7 +205,6 @@ inline bool DbspBilinearJoinZeroAlloc(
     const ZDelta<JoinK, ValA>* delta_a, uint32_t count_a,
     const ZDelta<JoinK, ValB>* delta_b, uint32_t count_b,
     EmitFn&& emit_fn) noexcept {
-    // Term 1: dA |><| B_old
     for (uint32_t i = 0u; i < count_a; ++i) {
         const auto& da = delta_a[i];
         if (da.weight == 0) continue;
@@ -223,11 +213,9 @@ inline bool DbspBilinearJoinZeroAlloc(
             if (prod != 0LL) emit_fn(da.key, da.val, vb, static_cast<int32_t>(prod));
         });
     }
-    // Advance A_old -> A_new
     for (uint32_t i = 0u; i < count_a; ++i) {
         if (!idx_a.ApplyDelta(delta_a[i].key, delta_a[i].val, delta_a[i].weight)) return false;
     }
-    // Term 2: A_new |><| dB
     for (uint32_t i = 0u; i < count_b; ++i) {
         const auto& db = delta_b[i];
         if (db.weight == 0) continue;
@@ -236,7 +224,6 @@ inline bool DbspBilinearJoinZeroAlloc(
             if (prod != 0LL) emit_fn(db.key, va, db.val, static_cast<int32_t>(prod));
         });
     }
-    // Advance B_old -> B_new
     for (uint32_t i = 0u; i < count_b; ++i) {
         if (!idx_b.ApplyDelta(delta_b[i].key, delta_b[i].val, delta_b[i].weight)) return false;
     }
@@ -313,6 +300,7 @@ public:
     template <typename Fn>
     void ForEachEligibleInRow(uint32_t row, uint32_t max_col, Fn&& fn) const noexcept {
         if (row >= kMaxN) return;
+        if (max_col > kMaxN) max_col = kMaxN;
         const uint32_t n_words = (max_col + 63u) >> 6u;
         const uint32_t lim     = (n_words < kWordsPerRow) ? n_words : kWordsPerRow;
         for (uint32_t w = 0u; w < lim; ++w) {
