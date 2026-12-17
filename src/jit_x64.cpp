@@ -256,10 +256,19 @@ JitSlab* CreateNewSlabLocked(size_t min_hot_bytes, uintptr_t hint_anchor_va = 0u
     slab->used = 96;
 
     // Mirror UNWIND_INFO table at the head of Cold Zone so RtlVirtualUnwind resolves cold stubs cleanly.
-    memcpy(slab->rw_base + slab->cold_base + 0,  &uib, sizeof(uib));
-    memcpy(slab->rw_base + slab->cold_base + 32, &uit, sizeof(uit));
+    UnwindInfoBlock uib_cold = uib;
+    uib_cold.prolog_sz = 0;
+    for (uint16_t& code : uib_cold.codes) code = static_cast<uint16_t>(code & 0xFF00u);
+    UnwindInfoTrig uit_cold = uit;
+    uit_cold.prolog_sz = 0;
+    for (uint16_t& code : uit_cold.codes) code = static_cast<uint16_t>(code & 0xFF00u);
+    UnwindInfoFormula uif_cold = uif;
+    uif_cold.prolog_sz = 0;
+    for (uint16_t& code : uif_cold.codes) code = static_cast<uint16_t>(code & 0xFF00u);
+    memcpy(slab->rw_base + slab->cold_base + 0,  &uib_cold, sizeof(uib_cold));
+    memcpy(slab->rw_base + slab->cold_base + 32, &uit_cold, sizeof(uit_cold));
     memcpy(slab->rw_base + slab->cold_base + 48, &uil, sizeof(uil));
-    memcpy(slab->rw_base + slab->cold_base + 64, &uif, sizeof(uif));
+    memcpy(slab->rw_base + slab->cold_base + 64, &uif_cold, sizeof(uif_cold));
     slab->cold_used = slab->cold_base + 96;
 
     eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
@@ -2254,9 +2263,15 @@ void OptimizeBlockBoundedEGraph(const std::vector<uint8_t>& is_target,
                     if (ek == EKind::Add) {
                         lo = std::clamp<int64_t>(classes[lec].lo + static_cast<int64_t>(m.imm), INT32_MIN, INT32_MAX);
                         hi = std::clamp<int64_t>(classes[lec].hi + static_cast<int64_t>(m.imm), INT32_MIN, INT32_MAX);
+                        if (m.imm == INT32_MIN && classes[lec].lo == INT32_MIN) {
+                            hi = std::max<int64_t>(hi, 0);
+                        }
                     } else if (ek == EKind::Sub) {
                         lo = std::clamp<int64_t>(classes[lec].lo - static_cast<int64_t>(m.imm), INT32_MIN, INT32_MAX);
                         hi = std::clamp<int64_t>(classes[lec].hi - static_cast<int64_t>(m.imm), INT32_MIN, INT32_MAX);
+                        if (m.imm == INT32_MIN && classes[lec].lo <= 0 && classes[lec].hi >= 0) {
+                            lo = INT32_MIN;
+                        }
                     }
                     new_ec = add_node(ek, lec, rec, no_sat, lo, hi, false, 0, -1);
                     break;
@@ -2856,9 +2871,9 @@ JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_n
             for (uint32_t i = 0; i < count; ++i) {
                 // If exiting an active promoted loop (at loop_end_ip + 1), land exit target here and flush GPRs.
                 if (active_plan && i == active_plan->loop_end_ip + 1u) {
-                    op_offsets[i] = a.code.size();
                     flush_active_plan();
                     if (is_target[i]) a.InvalidateChunkCache();
+                    op_offsets[i] = a.code.size();
                 } else {
                     if (const LoopPromoPlan* lp = find_plan_by_head(i)) {
                         // Pre-header loads BEFORE loop_head label (so backedge jumps straight into promoted loop!).
