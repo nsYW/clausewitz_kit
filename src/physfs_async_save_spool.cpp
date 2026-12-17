@@ -868,6 +868,7 @@ bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
     const uint64_t nbytes = static_cast<uint64_t>(h->buf.size());
     if (!h->overflowed) {
         struct SyncFallbackCtx {
+            std::atomic<bool> armed{false};
             std::atomic<bool> in_submit{true};
             std::atomic<bool> completed{false};
             DWORD             submit_tid   = 0u;
@@ -881,8 +882,17 @@ bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
         struct SubmitUnwindGuard {
             std::atomic<uint32_t>*           pending_ptr = nullptr;
             std::shared_ptr<SyncFallbackCtx> fb_ctx;
+
+            SubmitUnwindGuard(std::atomic<uint32_t>* p, std::shared_ptr<SyncFallbackCtx> c) noexcept
+                : pending_ptr(p), fb_ctx(std::move(c)) {}
+            SubmitUnwindGuard(const SubmitUnwindGuard&) = delete;
+            SubmitUnwindGuard& operator=(const SubmitUnwindGuard&) = delete;
+            SubmitUnwindGuard(SubmitUnwindGuard&&) = delete;
+            SubmitUnwindGuard& operator=(SubmitUnwindGuard&&) = delete;
+
             ~SubmitUnwindGuard() noexcept {
                 if (!fb_ctx || !pending_ptr) return;
+                if (!fb_ctx->armed.load(std::memory_order_acquire)) return;
                 if (!fb_ctx->completed.exchange(true, std::memory_order_acq_rel)) {
                     if (fb_ctx->in_submit.load(std::memory_order_acquire) &&
                         GetCurrentThreadId() == fb_ctx->submit_tid) {
@@ -909,7 +919,7 @@ bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
             payload.shards.resize(1u);
 
             std::atomic<uint32_t>* pending_ptr = &pending_commits_;
-            auto unwind = std::make_shared<SubmitUnwindGuard>(SubmitUnwindGuard{pending_ptr, fb_ctx});
+            auto unwind = std::make_shared<SubmitUnwindGuard>(pending_ptr, fb_ctx);
 
             req.on_complete = [pending_ptr, fb_ctx, unwind](bool commit_ok, uint64_t) noexcept {
                 if (!fb_ctx->completed.exchange(true, std::memory_order_acq_rel)) {
@@ -943,10 +953,14 @@ bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
             }
         } else {
             pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
+            fb_ctx->armed.store(true, std::memory_order_release);
             try {
                 ok = spool_.submit(std::move(req));
             } catch (...) {
                 ok = false;
+            }
+            if (!ok) {
+                req.on_complete = nullptr;
             }
             fb_ctx->in_submit.store(false, std::memory_order_release);
             if (ok) {
