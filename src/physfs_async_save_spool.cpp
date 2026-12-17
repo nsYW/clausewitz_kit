@@ -40,6 +40,8 @@ using FnPhysfsOpenAppend  = void*(__fastcall*)(const char* fname);
 using FnPhysfsDelete      = int(__fastcall*)(const char* fname);
 using FnPhysfsStat        = int(__fastcall*)(const char* fname, void* st);
 using FnPhysfsExists      = int(__fastcall*)(const char* fname);
+using FnPhysfsGetRealDir  = const char*(__fastcall*)(const char* fname);
+using FnPhysfsFindDir     = void*(__fastcall*)(const char* fname);
 using FnPhysfsEnumerate   = int(__fastcall*)(const char* dir, void* cb, void* data);
 using FnPhysfsEnumFiles   = char**(__fastcall*)(const char* dir);
 using FnPhysfsDeinit      = int(__fastcall*)();
@@ -100,6 +102,8 @@ FnPhysfsOpenAppend         g_orig_open_append   = nullptr;
 FnPhysfsDelete             g_orig_delete        = nullptr;
 FnPhysfsStat               g_orig_stat          = nullptr;
 FnPhysfsExists             g_orig_exists        = nullptr;
+FnPhysfsGetRealDir         g_orig_get_real_dir  = nullptr;
+FnPhysfsFindDir            g_orig_find_dir      = nullptr;
 FnPhysfsEnumerate          g_orig_enumerate     = nullptr;
 FnPhysfsEnumFiles          g_orig_enum_files    = nullptr;
 FnPhysfsDeinit             g_orig_deinit        = nullptr;
@@ -240,11 +244,25 @@ void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
     if (!open_write_fn) return nullptr;
     __try {
         const auto* c = reinterpret_cast<const uint8_t*>(open_write_fn);
-        // MSVC tail-call thunk: 33 D2 E9 <rel32> (xor edx, edx; jmp doOpenWrite).
         if (c[0] == 0x33u && c[1] == 0xD2u && c[2] == 0xE9u) {
             int32_t rel = 0;
             std::memcpy(&rel, c + 3, 4u);
             return const_cast<uint8_t*>(c + 7 + rel);
+        }
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void* DecodeSubRsp28CallHelper(void* fn) noexcept {
+    if (!fn) return nullptr;
+    __try {
+        const auto* c = reinterpret_cast<const uint8_t*>(fn);
+        if (c[0] == 0x48u && c[1] == 0x83u && c[2] == 0xECu && c[3] == 0x28u && c[4] == 0xE8u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, c + 5, 4u);
+            return const_cast<uint8_t*>(c + 9 + rel);
         }
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -490,6 +508,16 @@ int __fastcall DetourPhysfsStat(const char* fname, void* st) {
 int __fastcall DetourPhysfsExists(const char* fname) {
     MaybeBarrierAscii(fname);
     return g_orig_exists(fname);
+}
+
+const char* __fastcall DetourPhysfsGetRealDir(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_get_real_dir(fname);
+}
+
+void* __fastcall DetourPhysfsFindDir(const char* fname) {
+    MaybeBarrierAscii(fname);
+    return g_orig_find_dir(fname);
 }
 
 int __fastcall DetourPhysfsEnumerate(const char* dir, void* cb, void* data) {
@@ -1027,8 +1055,9 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     void* p_open_append = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openAppend",     "?PHYSFS_openAppend@@");
     void* p_delete      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_delete",         "?PHYSFS_delete@@");
     void* p_stat        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_stat",           "?PHYSFS_stat@@");
-    void* p_exists      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",         "?PHYSFS_exists@@");
-    void* p_enumerate   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",      "?PHYSFS_enumerate@@");
+    void* p_exists       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",         "?PHYSFS_exists@@");
+    void* p_get_real_dir = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_getRealDir",     "?PHYSFS_getRealDir@@");
+    void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",      "?PHYSFS_enumerate@@");
     void* p_enum_files  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
     void* p_deinit      = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit",         "?PHYSFS_deinit@@");
 
@@ -1118,8 +1147,22 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
                                          reinterpret_cast<void*>(&DetourPhysfsDelete), g_orig_delete)) ++hooks;
         if (p_stat && HookPhysfsExport("CKIT_PHYSFS_stat_bar", p_stat,
                                        reinterpret_cast<void*>(&DetourPhysfsStat), g_orig_stat)) ++hooks;
-        if (p_exists && HookPhysfsExport("CKIT_PHYSFS_exists_bar", p_exists,
-                                         reinterpret_cast<void*>(&DetourPhysfsExists), g_orig_exists)) ++hooks;
+        void* p_find_exists = DecodeSubRsp28CallHelper(p_exists);
+        void* p_find_real   = DecodeSubRsp28CallHelper(p_get_real_dir);
+        bool hooked_find_dir = false;
+        if (p_find_exists && p_find_exists == p_find_real) {
+            if (HookPhysfsExport("CKIT_PHYSFS_findDir_bar", p_find_exists,
+                                 reinterpret_cast<void*>(&DetourPhysfsFindDir), g_orig_find_dir)) {
+                ++hooks;
+                hooked_find_dir = true;
+            }
+        }
+        if (!hooked_find_dir) {
+            if (p_exists && HookPhysfsExport("CKIT_PHYSFS_exists_bar", p_exists,
+                                             reinterpret_cast<void*>(&DetourPhysfsExists), g_orig_exists)) ++hooks;
+            if (p_get_real_dir && HookPhysfsExport("CKIT_PHYSFS_getRealDir_bar", p_get_real_dir,
+                                                   reinterpret_cast<void*>(&DetourPhysfsGetRealDir), g_orig_get_real_dir)) ++hooks;
+        }
         if (p_enumerate && HookPhysfsExport("CKIT_PHYSFS_enumerate_bar", p_enumerate,
                                             reinterpret_cast<void*>(&DetourPhysfsEnumerate), g_orig_enumerate)) ++hooks;
         if (p_enum_files && HookPhysfsExport("CKIT_PHYSFS_enumFiles_bar", p_enum_files,
