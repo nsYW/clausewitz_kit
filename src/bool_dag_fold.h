@@ -107,6 +107,10 @@ struct BoolExprTree {
                    uint32_t count,
                    bool is_pure = true,
                    uint32_t opaque_leaf_id = 0u) noexcept {
+        if (count > 0u && !children) {
+            overflowed = true;
+            return kInvalidBoolNode;
+        }
         if (overflowed || node_count >= kMaxBoolExprNodes ||
             count > kMaxBoolExprEdges - edge_count) {
             overflowed = true;
@@ -416,11 +420,7 @@ struct BoolFoldCtx {
                 return;
             }
             if (sub.count == 1u && !sub.force_short_circuit_tail) {
-                FoldedBoolItem single = sub.items[0];
-                if (sub.eval_op == BoolOp::kNor) {
-                    single.invert = !single.invert;
-                }
-                PushItem(plan, single);
+                PushItem(plan, sub.items[0]);
                 return;
             }
             // If sub-expression simplified to a flattenable operator, splice its items in.
@@ -488,7 +488,7 @@ struct BoolFoldCtx {
             plan.force_short_circuit_tail = true;
         }
 
-        // Pure-segment deduplication (never crosses a P2_Barrier).
+        // Pure-segment deduplication (never crosses an impure barrier).
         uint32_t write_idx       = 0u;
         uint32_t seg_write_start = 0u;
         int32_t  last_barrier    = -1;
@@ -694,8 +694,13 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
                                  const uint16_t* edges,
                                  uint32_t edge_count,
                                  uint16_t node_idx,
-                                 EvalLeafFn&& eval_leaf) noexcept {
-    if (!nodes || node_idx >= node_count) return false;
+                                 EvalLeafFn&& eval_leaf,
+                                 uint64_t visiting_mask = 0u) noexcept {
+    if (!nodes || node_idx >= node_count || node_idx >= kMaxBoolExprNodes) return false;
+    if (edge_count > 0u && !edges) return false;
+    const uint64_t bit = 1ULL << node_idx;
+    if ((visiting_mask & bit) != 0u) return false;
+    const uint64_t next_vis = visiting_mask | bit;
     const BoolExprNode& n = nodes[node_idx];
     switch (n.op) {
         case BoolOp::kConstTrue:
@@ -710,10 +715,10 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
             if (n.child_count == 0u) return true;
             if (static_cast<uint32_t>(n.first_child) + static_cast<uint32_t>(n.child_count) > edge_count) return false;
             if (n.child_count == 1u) {
-                return !EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child], eval_leaf);
+                return !EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child], eval_leaf, next_vis);
             }
             for (uint16_t i = 0u; i < n.child_count; ++i) {
-                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf)) {
+                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf, next_vis)) {
                     return false;
                 }
             }
@@ -723,7 +728,7 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
             if (n.child_count == 0u) return true;
             if (static_cast<uint32_t>(n.first_child) + static_cast<uint32_t>(n.child_count) > edge_count) return false;
             for (uint16_t i = 0u; i < n.child_count; ++i) {
-                if (!EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf)) {
+                if (!EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf, next_vis)) {
                     return false;
                 }
             }
@@ -732,7 +737,7 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
         case BoolOp::kAnd: {
             if (static_cast<uint32_t>(n.first_child) + static_cast<uint32_t>(n.child_count) > edge_count) return false;
             for (uint16_t i = 0u; i < n.child_count; ++i) {
-                if (!EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf)) {
+                if (!EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf, next_vis)) {
                     return false;
                 }
             }
@@ -741,7 +746,7 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
         case BoolOp::kOr: {
             if (static_cast<uint32_t>(n.first_child) + static_cast<uint32_t>(n.child_count) > edge_count) return false;
             for (uint16_t i = 0u; i < n.child_count; ++i) {
-                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf)) {
+                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf, next_vis)) {
                     return true;
                 }
             }
@@ -750,7 +755,7 @@ inline bool EvaluateBoolExprTree(const BoolExprNode* nodes,
         case BoolOp::kNor: {
             if (static_cast<uint32_t>(n.first_child) + static_cast<uint32_t>(n.child_count) > edge_count) return false;
             for (uint16_t i = 0u; i < n.child_count; ++i) {
-                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf)) {
+                if (EvaluateBoolExprTree(nodes, node_count, edges, edge_count, edges[n.first_child + i], eval_leaf, next_vis)) {
                     return false;
                 }
             }

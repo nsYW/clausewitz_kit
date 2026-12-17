@@ -22,6 +22,7 @@ struct PhysfsAsyncSaveSpoolConfig {
     bool                    install_exit_process_barrier = true;
     bool                    register_vfs_save_barrier    = true;
     bool                    flush_before_open_write      = false;
+    bool                    skip_set_buffer_hook         = false;
     ShouldSpoolPathFn       should_spool_path            = nullptr;
     ShouldBarrierPathFn     should_barrier_path          = nullptr;
     ShouldBarrierWidePathFn should_barrier_wide_path     = nullptr;
@@ -86,6 +87,17 @@ public:
     int64_t FileLengthHandle(void* handle) const noexcept;
     int     CloseSpoolHandle(void* handle);
 
+    // Single-lock lookup + operation helpers (used by detours to avoid double-lookup and handle UAF).
+    bool TryWriteBytes(void* handle, const void* buf, uint64_t len, int64_t& out_ret);
+    bool TryWriteObjects(void* handle, const void* buf, uint32_t obj_sz, uint32_t obj_cnt, int64_t& out_ret);
+    bool TryFlushHandle(void* handle, int& out_ret) noexcept;
+    bool TrySetBufferHandle(void* handle, uint64_t bufsize, int& out_ret) noexcept;
+    bool TryEofHandle(void* handle, int& out_ret) const noexcept;
+    bool TryTellHandle(void* handle, int64_t& out_ret) const noexcept;
+    bool TrySeekHandle(void* handle, uint64_t pos, int& out_ret);
+    bool TryFileLengthHandle(void* handle, int64_t& out_ret) const noexcept;
+    bool TryCloseSpoolHandle(void* handle, int& out_ret);
+
     // UTF-8 write_dir + relative path -> normalized Win32 UTF-16 target path (rejects traversal/wildcards).
     static bool NormalizeUtf8SavePathW(const char* write_dir_utf8,
                                        const char* rel_fname_utf8,
@@ -108,7 +120,7 @@ private:
         bool                 overflowed = false;
     };
 
-    SpoolWriteHandle* LookupHandle(const void* handle) const noexcept;
+    int64_t WriteBytesLocked(SpoolWriteHandle* h, const void* buf, uint64_t len) noexcept;
     SpoolWriteHandle* TakeHandle(const void* handle) noexcept;
 
     eng::save::AsyncCommitSpool                       spool_;
