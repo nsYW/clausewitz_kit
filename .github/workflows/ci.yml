@@ -1,0 +1,57 @@
+name: CI (clausewitz_kit Win64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout clausewitz_kit
+        uses: actions/checkout@v4
+        with:
+          path: clausewitz_kit
+
+      - name: Checkout sibling SDKs
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/algo_core
+          path: algo_core
+
+      - name: Checkout sibling sig_engine
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/sig_engine
+          path: sig_engine
+
+      - name: Checkout sibling engine_core
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/engine_core
+          path: engine_core
+
+      - name: Checkout third_party deps (mimalloc/zlib-ng/libdeflate)
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/EU4-Perf-Accelerator
+          path: eu4_deps
+          sparse-checkout: |
+            src/third_party
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure & Build clausewitz_kit (MSVC x64 Release)
+        run: |
+          cmake -S clausewitz_kit -B build -A x64 `
+            -DALGO_CORE_DIR="$PWD/algo_core" `
+            -DSIG_ENGINE_DIR="$PWD/sig_engine" `
+            -DENGINE_CORE_DIR="$PWD/engine_core" `
+            -DTHIRD_PARTY_DIR="$PWD/eu4_deps/src/third_party"
+          cmake --build build --config Release -- /m

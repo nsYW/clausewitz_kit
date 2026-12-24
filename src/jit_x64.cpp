@@ -2716,7 +2716,9 @@ std::vector<LoopPromoPlan> AnalyzeLoopPromotions(const std::vector<MicroOp>& ops
 }
 
 JitBlockFn CompileBlockToX64(const MicroOp* ops, uint32_t count, bool direct_native_calls) {
-    return CompileBlockToX64Ex(ops, count, direct_native_calls, BlockOptTier::MiniSsa);
+    const BlockOptTier default_tier =
+        (count <= 256u) ? BlockOptTier::BoundedEGraph : BlockOptTier::MiniSsa;
+    return CompileBlockToX64Ex(ops, count, direct_native_calls, default_tier);
 }
 
 JitBlockFn CompileBlockToX64Ex(const MicroOp* ops, uint32_t count, bool direct_native_calls, BlockOptTier tier) {

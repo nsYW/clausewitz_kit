@@ -35,6 +35,7 @@ ModDetectResult InspectSingleModDescriptor(const wchar_t* mod_file_path,
                                            const ModProfileConfig& cfg);
 
 void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mods);
+void ParseContentLoadJson(const std::string& json, std::vector<std::string>& out_mods);
 
 bool InspectZipArchive(const wchar_t* zip_path,
                        const ModProfileConfig& cfg,

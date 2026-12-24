@@ -373,6 +373,138 @@ void ParseDlcLoadJson(const std::string& json, std::vector<std::string>& out_mod
     }
 }
 
+void ParseContentLoadJson(const std::string& json, std::vector<std::string>& out_mods) {
+    // Paradox Launcher v2 / Jomini content_load.json:
+    //   "enabledMods": [ { "path": "mod/foo.mod" }, ... ]  OR  "enabledMods": [ "mod/foo.mod", ... ]
+    size_t key = json.find("\"enabledMods\"");
+    if (key == std::string::npos) {
+        key = json.find("\"enabled_mods\"");
+        if (key == std::string::npos) return;
+    }
+    size_t lb = json.find('[', key);
+    if (lb == std::string::npos) return;
+
+    auto read_json_string = [&](size_t& idx, std::string& out_str) -> bool {
+        const size_t n = json.size();
+        if (idx >= n || json[idx] != '"') return false;
+        ++idx;
+        out_str.clear();
+        while (idx < n && json[idx] != '"') {
+            if (json[idx] == '\\' && idx + 1 < n) {
+                ++idx;
+                char esc = json[idx++];
+                switch (esc) {
+                    case '"':  out_str.push_back('"');  break;
+                    case '\\': out_str.push_back('\\'); break;
+                    case '/':  out_str.push_back('/');  break;
+                    case 'b':  out_str.push_back('\b'); break;
+                    case 'f':  out_str.push_back('\f'); break;
+                    case 'n':  out_str.push_back('\n'); break;
+                    case 'r':  out_str.push_back('\r'); break;
+                    case 't':  out_str.push_back('\t'); break;
+                    case 'u': {
+                        unsigned cp = 0;
+                        if (ParseHex4(json, idx, cp)) {
+                            idx += 4;
+                            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                                unsigned lo = 0;
+                                if (idx + 6u <= n && json[idx] == '\\' && json[idx + 1u] == 'u' &&
+                                    ParseHex4(json, idx + 2u, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                    idx += 6u;
+                                    const uint32_t full_cp =
+                                        0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                    AppendUtf8CodePoint(out_str, full_cp);
+                                } else {
+                                    AppendUtf8CodePoint(out_str, 0xFFFDu);
+                                }
+                            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                                AppendUtf8CodePoint(out_str, 0xFFFDu);
+                            } else {
+                                AppendUtf8CodePoint(out_str, cp);
+                            }
+                            break;
+                        }
+                        out_str.push_back('u');
+                        break;
+                    }
+                    default: out_str.push_back(esc); break;
+                }
+            } else {
+                out_str.push_back(json[idx++]);
+            }
+        }
+        if (idx < n && json[idx] == '"') ++idx;
+        return true;
+    };
+
+    const size_t n = json.size();
+    size_t i = lb + 1;
+    int depth = 1;
+    while (i < n && depth > 0) {
+        const char c = json[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',') {
+            ++i;
+            continue;
+        }
+        if (c == ']') {
+            --depth;
+            ++i;
+            break;
+        }
+        if (c == '"') {
+            std::string item;
+            if (read_json_string(i, item) && !item.empty()) {
+                out_mods.push_back(std::move(item));
+            }
+            continue;
+        }
+        if (c == '{') {
+            // Object entry: extract "path": "..." while respecting nested braces/strings.
+            int obj_depth = 1;
+            ++i;
+            std::string last_key;
+            bool expect_val = false;
+            while (i < n && obj_depth > 0) {
+                const char oc = json[i];
+                if (oc == ' ' || oc == '\t' || oc == '\r' || oc == '\n') {
+                    ++i;
+                } else if (oc == '{') {
+                    ++obj_depth;
+                    ++i;
+                } else if (oc == '}') {
+                    --obj_depth;
+                    ++i;
+                } else if (oc == ':') {
+                    expect_val = true;
+                    ++i;
+                } else if (oc == ',') {
+                    expect_val = false;
+                    last_key.clear();
+                    ++i;
+                } else if (oc == '"') {
+                    std::string s;
+                    (void)read_json_string(i, s);
+                    if (obj_depth == 1) {
+                        if (!expect_val) {
+                            last_key = std::move(s);
+                        } else {
+                            if (last_key == "path" && !s.empty()) {
+                                out_mods.push_back(std::move(s));
+                            }
+                            expect_val = false;
+                            last_key.clear();
+                        }
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+}
+
 bool InspectZipArchive(const wchar_t* zip_path,
                        const ModProfileConfig& cfg,
                        uint32_t& out_se_files,
@@ -617,6 +749,11 @@ ModDetectResult DetectActiveModProfile(const char* game_exe_dir, const ModProfil
         std::string json = ReadSmallFileUtf8(dlc_json_path.c_str(), 256 * 1024);
         if (!json.empty()) {
             ParseDlcLoadJson(json, mod_entries);
+        }
+        std::wstring content_json_path = user_dir + L"\\content_load.json";
+        std::string cjson = ReadSmallFileUtf8(content_json_path.c_str(), 512 * 1024);
+        if (!cjson.empty()) {
+            ParseContentLoadJson(cjson, mod_entries);
         }
     }
 
