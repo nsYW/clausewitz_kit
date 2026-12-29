@@ -6,6 +6,52 @@
 
 namespace ckit::lifecycle {
 
+template <class Domain>
+class MutationScope {
+    inline static std::atomic<unsigned> depth_{0};
+public:
+    MutationScope() noexcept { depth_.fetch_add(1, std::memory_order_acq_rel); }
+    ~MutationScope() { depth_.fetch_sub(1, std::memory_order_acq_rel); }
+    MutationScope(const MutationScope&) = delete;
+    MutationScope& operator=(const MutationScope&) = delete;
+    static bool Active() noexcept {
+        return depth_.load(std::memory_order_acquire) != 0;
+    }
+};
+
+class ReadOnlyEpoch {
+    std::atomic<uint64_t> state_{1ull << 32u};
+public:
+    void Enter() noexcept { state_.fetch_add(1u, std::memory_order_acq_rel); }
+    void Leave() noexcept {
+        uint64_t cur = state_.load(std::memory_order_acquire);
+        while (const auto depth = static_cast<uint32_t>(cur)) {
+            uint64_t next = cur - 1u;
+            if (depth == 1u) next += 1ull << 32u;
+            if (state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) return;
+        }
+    }
+    bool Active() const noexcept {
+        return static_cast<uint32_t>(state_.load(std::memory_order_acquire)) != 0u;
+    }
+    template<class ReadEpoch>
+    uint64_t Current(ReadEpoch epoch) const noexcept {
+        const uint64_t state = state_.load(std::memory_order_acquire);
+        return static_cast<uint32_t>(state) ? (state & 0xFFFFFFFF00000000ull) | epoch() : 0ull;
+    }
+};
+
+constexpr uint64_t PackEpochs(uint32_t a, uint32_t b) noexcept {
+    const uint64_t ep = (static_cast<uint64_t>(a) << 32u) | b;
+    return ep ? ep : 1ull;
+}
+
+constexpr uint64_t PackEpochs20_22_22(uint64_t a, uint64_t b, uint64_t c) noexcept {
+    const uint64_t ep = ((a & 0xFFFFFull) << 44u) | ((b & 0x3FFFFFull) << 22u) | (c & 0x3FFFFFull);
+    return ep ? ep : 1ull;
+}
+
 template <size_t MaxCallbacks = 32u>
 class SessionLifecycleBus {
     static_assert(MaxCallbacks >= 1u, "MaxCallbacks must be >= 1");
@@ -23,10 +69,12 @@ public:
 
     void NotifyWorldInitBegin(uintptr_t world_ptr) noexcept {
         AcquireBusLock();
+        const uintptr_t prev = observed_world_.load(std::memory_order_relaxed);
+        const bool changed = prev != 0u && prev != world_ptr;
+        if (changed) read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         in_load_bracket_.store(true, std::memory_order_release);
-        const uintptr_t prev = observed_world_.exchange(world_ptr, std::memory_order_acq_rel);
-        if (prev != 0u && world_ptr != 0u && prev != world_ptr) {
-            read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        observed_world_.store(world_ptr, std::memory_order_release);
+        if (changed) {
             InvokeCallbacks(ro_cbs_, ro_count_);
             read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         }
@@ -35,11 +83,11 @@ public:
 
     void NotifyPostSaveLoad(uintptr_t world_ptr = 0u) noexcept {
         AcquireBusLock();
+        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         if (world_ptr != 0u) {
             observed_world_.store(world_ptr, std::memory_order_release);
         }
         in_load_bracket_.store(false, std::memory_order_release);
-        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         InvokeCallbacks(ro_cbs_, ro_count_);
         read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         ReleaseBusLock();
@@ -48,10 +96,10 @@ public:
     // Clear observed_world_ before teardown to prevent heap-reuse ABA.
     void NotifyPreWorldDestroy() noexcept {
         AcquireBusLock();
-        in_load_bracket_.store(false, std::memory_order_release);
-        observed_world_.store(0u, std::memory_order_release);
         writeback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        in_load_bracket_.store(false, std::memory_order_release);
+        observed_world_.store(0u, std::memory_order_release);
         InvokeCallbacks(wb_cbs_, wb_count_);
         InvokeCallbacks(ro_cbs_, ro_count_);
         read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
@@ -72,13 +120,14 @@ public:
             ReleaseBusLock();
             return false;
         }
-        observed_world_.store(cur_world_ptr, std::memory_order_release);
         if (prev == 0u) {
+            observed_world_.store(cur_world_ptr, std::memory_order_release);
             ReleaseBusLock();
             return false;
         }
         if (out_prev) *out_prev = prev;
         read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        observed_world_.store(cur_world_ptr, std::memory_order_release);
         InvokeCallbacks(ro_cbs_, ro_count_);
         read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         ReleaseBusLock();
@@ -114,6 +163,8 @@ public:
     // Bump epochs monotonically instead of rewinding to avoid ABA.
     void Reset() noexcept {
         AcquireBusLock();
+        writeback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         ro_count_.store(0u, std::memory_order_release);
         wb_count_.store(0u, std::memory_order_release);
         for (size_t i = 0; i < MaxCallbacks; ++i) {
@@ -122,8 +173,8 @@ public:
         }
         observed_world_.store(0u, std::memory_order_release);
         in_load_bracket_.store(false, std::memory_order_release);
-        read_epoch_.fetch_add(2u, std::memory_order_acq_rel);
-        writeback_epoch_.fetch_add(2u, std::memory_order_acq_rel);
+        read_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        writeback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
         ReleaseBusLock();
     }
 

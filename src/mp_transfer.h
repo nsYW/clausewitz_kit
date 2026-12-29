@@ -8,6 +8,18 @@
 
 namespace ckit::mp {
 
+inline double QpcSecondsPerTick() noexcept {
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    return (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+}
+
+inline double NowSec(const double& qpc_to_sec) noexcept {
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    return static_cast<double>(q.QuadPart) * qpc_to_sec;
+}
+
 enum class TransportKind : uint8_t {
     Unknown  = 0,
     SteamP2P = 1,

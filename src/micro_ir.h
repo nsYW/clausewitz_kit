@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 
 namespace ckit::ir {
@@ -32,6 +33,48 @@ struct FlatTable {
     SRWLOCK                flush_lock = SRWLOCK_INIT;
     std::atomic<VarChunk*> chunks[kMaxChunks]{};
 };
+
+inline bool FlatHasAnyPresent(const FlatTable* tbl) noexcept {
+    if (!tbl || tbl->state.load(std::memory_order_acquire) != 2) return false;
+    uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
+    const uint32_t limit_mc = (mc <= kMaxChunks) ? mc : kMaxChunks;
+    for (uint32_t ci = 0; ci < limit_mc; ++ci) {
+        VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
+        if (!c) continue;
+        for (uint32_t w = 0; w < kChunkWords; ++w) {
+            if (c->present[w] != 0) return true;
+        }
+    }
+    return false;
+}
+
+inline void ClearTableChunks(FlatTable* tbl) noexcept {
+    uint16_t mc = tbl->max_chunk.load(std::memory_order_acquire);
+    for (uint32_t ci = 0; ci < mc; ++ci) {
+        VarChunk* c = tbl->chunks[ci].load(std::memory_order_acquire);
+        if (c) {
+            std::memset(c->val, 0, sizeof(c->val));
+            for (uint32_t w = 0; w < kChunkWords; ++w) {
+                c->present[w] = 0;
+                c->dirty[w]   = 0;
+            }
+        }
+    }
+    tbl->has_dirty.store(0, std::memory_order_relaxed);
+}
+
+__forceinline bool MatchesImportedTable(const FlatTable* tbl,
+                                        uintptr_t cv_addr, uint64_t native_head) noexcept {
+    return tbl->state.load(std::memory_order_acquire) == 2 &&
+           tbl->bound_cv.load(std::memory_order_relaxed) == cv_addr &&
+           tbl->bound_head.load(std::memory_order_relaxed) == native_head;
+}
+
+template <auto ImportSlow>
+__forceinline void EnsureImportedSnapshot(FlatTable* tbl, uintptr_t cv_addr, uint64_t native_head) {
+    if (!MatchesImportedTable(tbl, cv_addr, native_head))
+        ImportSlow(tbl, cv_addr, native_head);
+}
 
 enum MicroOpCode : uint8_t {
     MOP_SET_IMM = 0,

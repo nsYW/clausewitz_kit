@@ -121,6 +121,7 @@ public:
     }
 
     [[nodiscard]] uint32_t FindFirstDivergingEntity(const SubsysMerkleTree& peer) const noexcept {
+        if (any_dirty_ || peer.any_dirty_) return 0xFFFFFFFFu;
         if (root_ == peer.root_) return 0xFFFFFFFFu;
         for (uint32_t c = 0u; c < kNumChunks; ++c) {
             if (chunks_[c] != peer.chunks_[c]) {
@@ -149,6 +150,11 @@ public:
     static constexpr uint32_t kRingMask    = kRingDays - 1u;
     static constexpr uint32_t kMaxEntities = 4096u;
 
+    struct ComparisonInfo {
+        uint32_t common_days = 0u;
+        bool history_truncated = false;
+    };
+
     void Reset() noexcept {
         for (uint32_t s = 0u; s < 8u; ++s) trees_[s].Reset();
         for (uint32_t d = 0u; d < kRingDays; ++d) ring_[d] = DayMerkleSnapshot{};
@@ -171,6 +177,11 @@ public:
             root = CombineMerkle128(root, snap.subsys[s]);
         }
         snap.root = root;
+        if (ring_count_ != 0u) {
+            const int32_t previous = ring_[(ring_count_ - 1u) & kRingMask].day;
+            if (day < previous) ring_count_ = 0u;
+            else if (day == previous) --ring_count_;
+        }
         ring_[ring_count_ & kRingMask] = snap;
         ++ring_count_;
         return snap;
@@ -179,42 +190,38 @@ public:
     [[nodiscard]] int32_t FindFirstDivergingDay(const MerkleOosLocator& peer,
                                                 int32_t& out_day,
                                                 SubsysId& out_subsys,
-                                                uint32_t& out_entity_id) const noexcept {
+                                                uint32_t& out_entity_id,
+                                                ComparisonInfo* info = nullptr) const noexcept {
         out_day       = -1;
         out_subsys    = SubsysId::Count;
         out_entity_id = 0xFFFFFFFFu;
-        const uint32_t avail_a = (ring_count_ < kRingDays) ? ring_count_ : kRingDays;
-        const uint32_t avail_b = (peer.ring_count_ < kRingDays) ? peer.ring_count_ : kRingDays;
-        const uint32_t n = (avail_a < avail_b) ? avail_a : avail_b;
-        if (n == 0u) return -1;
-
-        const uint32_t start_a = ring_count_ - n;
-        const uint32_t start_b = peer.ring_count_ - n;
-        auto get_a = [&](uint32_t k) -> const DayMerkleSnapshot& { return ring_[(start_a + k) & kRingMask]; };
-        auto get_b = [&](uint32_t k) -> const DayMerkleSnapshot& { return peer.ring_[(start_b + k) & kRingMask]; };
-
-        if (get_a(n - 1u).root == get_b(n - 1u).root) return -1;
-
-        uint32_t lo = 0u;
-        uint32_t hi = n - 1u;
-        while (lo < hi) {
-            const uint32_t mid = lo + ((hi - lo) >> 1);
-            if (get_a(mid).root != get_b(mid).root) hi = mid;
-            else lo = mid + 1u;
-        }
-        const DayMerkleSnapshot& sa = get_a(lo);
-        const DayMerkleSnapshot& sb = get_b(lo);
-        out_day = sa.day;
-        for (uint32_t s = 0u; s < 8u; ++s) {
-            if (sa.subsys[s] != sb.subsys[s]) {
-                out_subsys = static_cast<SubsysId>(s);
-                if (lo == n - 1u) {
-                    out_entity_id = trees_[s].FindFirstDivergingEntity(peer.trees_[s]);
+        ComparisonInfo coverage{0u, ring_count_ > kRingDays || peer.ring_count_ > kRingDays};
+        uint64_t a = ring_count_ > kRingDays ? ring_count_ - kRingDays : 0u;
+        uint64_t b = peer.ring_count_ > kRingDays ? peer.ring_count_ - kRingDays : 0u;
+        int32_t first = -1;
+        while (a < ring_count_ && b < peer.ring_count_) {
+            const auto& sa = ring_[a & kRingMask];
+            const auto& sb = peer.ring_[b & kRingMask];
+            if (sa.day < sb.day) { ++a; continue; }
+            if (sb.day < sa.day) { ++b; continue; }
+            if (first < 0 && sa.root != sb.root) {
+                first = static_cast<int32_t>(coverage.common_days);
+                out_day = sa.day;
+                for (uint32_t s = 0u; s < 8u; ++s) {
+                    if (sa.subsys[s] == sb.subsys[s]) continue;
+                    out_subsys = static_cast<SubsysId>(s);
+                    if (a + 1u == ring_count_ && b + 1u == peer.ring_count_) {
+                        out_entity_id = trees_[s].FindFirstDivergingEntity(peer.trees_[s]);
+                    }
+                    break;
                 }
-                break;
             }
+            ++coverage.common_days;
+            ++a;
+            ++b;
         }
-        return static_cast<int32_t>(lo);
+        if (info) *info = coverage;
+        return first;
     }
 
     [[nodiscard]] const SubsysMerkleTree<kMaxEntities>& SubsysTree(SubsysId s) const noexcept {
@@ -224,7 +231,7 @@ public:
 private:
     SubsysMerkleTree<kMaxEntities> trees_[8]{};
     DayMerkleSnapshot              ring_[kRingDays]{};
-    uint32_t                       ring_count_ = 0u;
+    uint64_t                       ring_count_ = 0u;
 };
 
 }

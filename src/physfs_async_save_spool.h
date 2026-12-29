@@ -7,6 +7,8 @@
 #include <string>
 #include <unordered_map>
 
+#define CKIT_SAVE_COMMIT_RESULTS_VERSION 1
+
 namespace ckit::save {
 
 using ShouldSpoolPathFn       = bool(*)(const char* fname) noexcept;
@@ -27,7 +29,65 @@ struct PhysfsAsyncSaveSpoolConfig {
     ShouldBarrierPathFn     should_barrier_path          = nullptr;
     ShouldBarrierWidePathFn should_barrier_wide_path     = nullptr;
     IsBypassActiveFn        is_bypass_active             = nullptr;
+    uint32_t                log_channel                  = 0xFFFFFFFFu;
+    bool                    confirm_all_writes          = false;
 };
+
+template<size_t MaxLength, bool ExcludeMp, size_t... N>
+inline bool IsLocalSavePath(const char* name, const char (&...extensions)[N]) noexcept {
+    const auto sep = [](char c) { return c == '/' || c == '\\'; };
+    const auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; };
+    if (!name || !*name) return false;
+    if (sep(*name)) ++name;
+    constexpr char root[] = "save games";
+    for (size_t i = 0; i < sizeof(root) - 1; ++i)
+        if (lower(name[i]) != root[i]) return false;
+    if (!sep(name[sizeof(root) - 1])) return false;
+    const char* segment = name + sizeof(root);
+    const char* p = segment;
+    for (; *p; ++p) {
+        if constexpr (MaxLength != 0)
+            if (static_cast<size_t>(p - name) >= MaxLength) return false;
+        if (*p == ':' || *p == '*' || *p == '?') return false;
+        if (sep(*p)) {
+            if (p == segment || p[-1] == '.' || p[-1] == ' ') return false;
+            segment = p + 1;
+        }
+        if constexpr (ExcludeMp)
+            if (lower(p[0]) == 'm' && lower(p[1]) == 'p' && p[2] == '_') return false;
+    }
+    const auto ends_with = [&]<size_t K>(const char (&ext)[K]) {
+        constexpr size_t len = K - 1;
+        if (static_cast<size_t>(p - segment) <= len) return false;
+        const char* tail = p - len;
+        for (size_t i = 0; i < len; ++i)
+            if (lower(tail[i]) != ext[i]) return false;
+        return true;
+    };
+    return (ends_with(extensions) || ...);
+}
+
+struct LocalSaveOptions {
+    bool   async_save_spool            = true;
+    bool   skip_set_buffer_hook        = false;
+    bool (*is_mp_active_fn)() noexcept = nullptr;
+    uint32_t log_channel               = 0xFFFFFFFFu;
+    bool confirm_all_writes            = false;
+};
+
+inline PhysfsAsyncSaveSpoolConfig LocalSpoolConfig(const LocalSaveOptions& cfg,
+                                                   ShouldSpoolPathFn accept,
+                                                   size_t limit, bool flush_before_write) noexcept {
+    PhysfsAsyncSaveSpoolConfig spool{};
+    spool.max_spool_bytes = limit;
+    spool.flush_before_open_write = flush_before_write;
+    spool.skip_set_buffer_hook = cfg.skip_set_buffer_hook;
+    spool.should_spool_path = accept;
+    spool.is_bypass_active = cfg.is_mp_active_fn;
+    spool.log_channel = cfg.log_channel;
+    spool.confirm_all_writes = cfg.confirm_all_writes;
+    return spool;
+}
 
 struct PhysfsAsyncSaveSpoolStats {
     bool     active              = false;
@@ -44,6 +104,18 @@ struct PhysfsAsyncSaveSpoolStats {
     uint64_t last_raw_bytes      = 0u;
     uint64_t last_handoff_us     = 0u;
     uint64_t last_disk_commit_us = 0u;
+    uint64_t last_failure_id     = 0u;
+    uint32_t last_error          = 0u;
+    uint32_t unresolved_paths    = 0u;
+};
+
+enum class SaveBarrierResult { Committed, Failed, NotDrained };
+
+struct SaveFailure {
+    uint64_t sequence = 0u;
+    uint32_t error = 0u;
+    std::wstring target_path;
+    std::wstring recovery_path;
 };
 
 class PhysfsAsyncSaveSpool {
@@ -56,8 +128,10 @@ public:
 
     bool InstallHooks(uintptr_t host_base, const PhysfsAsyncSaveSpoolConfig& cfg);
 
-    void FlushBarrier() noexcept;
+    bool FlushBarrier() noexcept;
     bool FlushBarrierTimeout(uint32_t timeout_ms) noexcept;
+    [[nodiscard]] SaveBarrierResult WaitForCommits(uint32_t timeout_ms) noexcept;
+    [[nodiscard]] SaveFailure LastFailure() const;
 
     // Pass process_terminating=true ONLY inside DllMain(DLL_PROCESS_DETACH, lpvReserved != nullptr).
     void Shutdown(bool process_terminating = false) noexcept;
@@ -109,11 +183,15 @@ private:
         std::wstring         target_path;
         std::vector<uint8_t> buf;
         uint64_t             pos        = 0u;
-        bool                 overflowed = false;
+        bool                 failed = false;
+        bool                 closing = false;
+        bool                 restart_allowed = false;
+        bool                 needs_write = false;
     };
 
     int64_t WriteBytesLocked(SpoolWriteHandle* h, const void* buf, uint64_t len) noexcept;
-    SpoolWriteHandle* TakeHandle(const void* handle) noexcept;
+    bool RequiresConfirmation(const std::wstring& path) const noexcept;
+    void RecordResult(const eng::save::SaveCommitResult& result) noexcept;
 
     eng::save::AsyncCommitSpool                       spool_;
     mutable void*                                     handles_srw_storage_ = nullptr;
@@ -127,6 +205,15 @@ private:
     ShouldBarrierPathFn     should_barrier_path_     = nullptr;
     ShouldBarrierWidePathFn should_barrier_wide_path_ = nullptr;
     IsBypassActiveFn        is_bypass_active_        = nullptr;
+    uint32_t                log_channel_             = 0xFFFFFFFFu;
+    bool                    confirm_all_writes_      = false;
+
+    mutable void*            results_srw_storage_ = nullptr;
+    std::vector<std::wstring> failed_paths_;
+    SaveFailure              last_failure_;
+    std::atomic<uint32_t>    unresolved_paths_{0u};
+    std::atomic<bool>        tracking_failed_{false};
+    std::atomic<bool>        stopped_{false};
 
     std::atomic<bool>     active_{false};
     std::atomic<uint32_t> hooks_installed_{0u};

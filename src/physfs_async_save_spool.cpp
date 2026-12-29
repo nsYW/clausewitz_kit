@@ -5,12 +5,15 @@
 #include <windows.h>
 
 #include "physfs_async_save_spool.h"
+#include "async_log.h"
 #include "physfs_vfs_cache.h"
 #include "hook_util.h"
 #include "os_tune.h"
 #include "x64_len_dec.h"
 
 #include <cstring>
+#include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <new>
 #include <utility>
@@ -123,8 +126,6 @@ bool Utf8ToWide(const char* src, std::wstring& out) {
     return MultiByteToWideChar(CP_UTF8, 0, src, -1, out.data(), n) == n;
 }
 
-std::atomic<uint64_t> g_sync_fallback_seq{0u};
-
 void EnsureParentDirExistsW(const std::wstring& file_path) {
     const size_t last_slash = file_path.rfind(L'\\');
     if (last_slash == std::wstring::npos || last_slash <= 2u) return;
@@ -146,50 +147,6 @@ void EnsureParentDirExistsW(const std::wstring& file_path) {
             CreateDirectoryW(dir.c_str(), nullptr);
         }
         pos = next + 1u;
-    }
-}
-
-bool WriteAtomicDirectW(const std::wstring& target_path, const uint8_t* data, size_t len) noexcept {
-    if (target_path.empty() || (len > 0u && !data)) return false;
-    try {
-        EnsureParentDirExistsW(target_path);
-        const uint64_t seq = g_sync_fallback_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        const std::wstring tmp_path =
-            target_path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-            std::to_wstring(seq) + L".tmp_sync";
-        HANDLE hf = CreateFileW(
-            tmp_path.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf == INVALID_HANDLE_VALUE) return false;
-
-        constexpr DWORD kChunkBytes = 64u * 1024u * 1024u;
-        size_t off = 0u;
-        bool write_ok = true;
-        while (off < len) {
-            const size_t rem = len - off;
-            const DWORD to_write = (rem > kChunkBytes) ? kChunkBytes : static_cast<DWORD>(rem);
-            DWORD written = 0u;
-            if (!WriteFile(hf, data + off, to_write, &written, nullptr) || written == 0u) {
-                write_ok = false;
-                break;
-            }
-            off += static_cast<size_t>(written);
-        }
-        if (write_ok) {
-            FlushFileBuffers(hf);
-        }
-        CloseHandle(hf);
-        if (!write_ok) {
-            DeleteFileW(tmp_path.c_str());
-            return false;
-        }
-        if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(tmp_path.c_str());
-            return false;
-        }
-        return true;
-    } catch (...) {
-        return false;
     }
 }
 
@@ -558,6 +515,7 @@ BOOL WINAPI DetourDeleteFileW(LPCWSTR lpFileName) {
 PhysfsAsyncSaveSpool::PhysfsAsyncSaveSpool(size_t max_queue_depth) noexcept
     : spool_(max_queue_depth > 0u ? max_queue_depth : 8u) {
     InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
+    InitializeSRWLock(reinterpret_cast<SRWLOCK*>(&results_srw_storage_));
 }
 
 PhysfsAsyncSaveSpool::~PhysfsAsyncSaveSpool() {
@@ -672,11 +630,15 @@ bool PhysfsAsyncSaveSpool::IsBypassActive() const noexcept {
 
 int64_t PhysfsAsyncSaveSpool::WriteBytesLocked(SpoolWriteHandle* h, const void* buf, uint64_t len) noexcept {
     if (len == 0u) return 0;
-    if (!buf || h->overflowed) return -1;
+    if (h->closing) return -1;
+    if (!buf || h->failed) {
+        h->failed = true;
+        return -1;
+    }
 
     const uint64_t end_pos = h->pos + len;
     if (end_pos < h->pos || end_pos > static_cast<uint64_t>(max_spool_bytes_)) {
-        h->overflowed = true;
+        h->failed = true;
         return -1;
     }
     try {
@@ -685,34 +647,23 @@ int64_t PhysfsAsyncSaveSpool::WriteBytesLocked(SpoolWriteHandle* h, const void* 
         }
         std::memcpy(h->buf.data() + static_cast<size_t>(h->pos), buf, static_cast<size_t>(len));
         h->pos = end_pos;
+        h->needs_write = false;
         return static_cast<int64_t>(len);
     } catch (...) {
-        h->overflowed = true;
+        h->failed = true;
         return -1;
     }
 }
 
-PhysfsAsyncSaveSpool::SpoolWriteHandle* PhysfsAsyncSaveSpool::TakeHandle(const void* handle) noexcept {
-    if (!handle || active_handles_.load(std::memory_order_acquire) == 0u) {
-        return nullptr;
-    }
-    SpoolWriteHandle* h = nullptr;
-    ScopedSrwExclusive lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
-    auto it = handles_.find(handle);
-    if (it != handles_.end()) {
-        h = it->second;
-        handles_.erase(it);
-        active_handles_.fetch_sub(1u, std::memory_order_release);
-    }
-    return h;
-}
-
-void* PhysfsAsyncSaveSpool::OpenSpoolHandle(const char* write_dir_utf8, const char* rel_fname_utf8) {
+void* PhysfsAsyncSaveSpool::OpenSpoolHandle(const char* write_dir_utf8, const char* rel_fname_utf8) try {
+    if (stopped_.load(std::memory_order_acquire)) return nullptr;
     std::wstring full_target;
     if (!NormalizeUtf8SavePathW(write_dir_utf8, rel_fname_utf8, full_target)) {
         return nullptr;
     }
     EnsureParentDirExistsW(full_target);
+    full_target = eng::save::AsyncCommitSpool::NormalizeTargetPath(full_target);
+    if (full_target.empty()) return nullptr;
     auto* h = new (std::nothrow) SpoolWriteHandle();
     if (!h) return nullptr;
 
@@ -728,6 +679,10 @@ void* PhysfsAsyncSaveSpool::OpenSpoolHandle(const char* write_dir_utf8, const ch
 
     {
         ScopedSrwExclusive lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
+        if (stopped_.load(std::memory_order_acquire)) {
+            delete h;
+            return nullptr;
+        }
         try {
             handles_.emplace(h, h);
         } catch (...) {
@@ -737,6 +692,8 @@ void* PhysfsAsyncSaveSpool::OpenSpoolHandle(const char* write_dir_utf8, const ch
         active_handles_.fetch_add(1u, std::memory_order_release);
     }
     return static_cast<void*>(h);
+} catch (...) {
+    return nullptr;
 }
 
 bool PhysfsAsyncSaveSpool::IsSpoolHandle(const void* handle) const noexcept {
@@ -786,8 +743,10 @@ bool PhysfsAsyncSaveSpool::TryFlushHandle(void* handle, int& out_ret) noexcept {
         return false;
     }
     ScopedSrwShared lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
-    if (handles_.find(handle) == handles_.end()) return false;
-    out_ret = 1;
+    auto it = handles_.find(handle);
+    if (it == handles_.end()) return false;
+    const auto& h = *it->second;
+    out_ret = h.failed || h.closing || h.needs_write ? 0 : 1;
     return true;
 }
 
@@ -832,7 +791,20 @@ bool PhysfsAsyncSaveSpool::TrySeekHandle(void* handle, uint64_t pos, int& out_re
     auto it = handles_.find(handle);
     if (it == handles_.end()) return false;
     SpoolWriteHandle* h = it->second;
-    if (pos > static_cast<uint64_t>(max_spool_bytes_)) {
+    if (h->closing) {
+        out_ret = 0;
+        return true;
+    }
+    if (h->restart_allowed && pos == 0u) {
+        h->failed = false;
+        h->restart_allowed = false;
+        h->needs_write = true;
+        h->pos = 0;
+        out_ret = 1;
+        return true;
+    }
+    if (h->failed || pos > static_cast<uint64_t>(max_spool_bytes_)) {
+        h->failed = true;
         out_ret = 0;
         return true;
     }
@@ -843,6 +815,7 @@ bool PhysfsAsyncSaveSpool::TrySeekHandle(void* handle, uint64_t pos, int& out_re
         h->pos  = pos;
         out_ret = 1;
     } catch (...) {
+        h->failed = true;
         out_ret = 0;
     }
     return true;
@@ -855,129 +828,136 @@ bool PhysfsAsyncSaveSpool::TryFileLengthHandle(void* handle, int64_t& out_ret) c
     ScopedSrwShared lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
     auto it = handles_.find(handle);
     if (it == handles_.end()) return false;
-    out_ret = static_cast<int64_t>(it->second->buf.size());
+    out_ret = it->second->closing ? -1 : static_cast<int64_t>(it->second->buf.size());
     return true;
 }
 
-bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
-    SpoolWriteHandle* h = TakeHandle(handle);
-    if (!h) return false;
-    std::unique_ptr<SpoolWriteHandle> h_guard(h);
+bool PhysfsAsyncSaveSpool::RequiresConfirmation(const std::wstring& path) const noexcept {
+    if (confirm_all_writes_ || tracking_failed_.load(std::memory_order_acquire)) return true;
+    if (unresolved_paths_.load(std::memory_order_acquire) == 0u) return false;
+    ScopedSrwShared lk(reinterpret_cast<SRWLOCK*>(&results_srw_storage_));
+    return std::any_of(failed_paths_.begin(), failed_paths_.end(), [&](const auto& failed) {
+        return CompareStringOrdinal(failed.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL;
+    });
+}
 
-    bool ok = false;
-    const uint64_t nbytes = static_cast<uint64_t>(h->buf.size());
-    if (!h->overflowed) {
-        struct SyncFallbackCtx {
-            std::atomic<bool> armed{false};
-            std::atomic<bool> in_submit{true};
-            std::atomic<bool> completed{false};
-            DWORD             submit_tid   = 0u;
-            std::wstring      target_path;
-            const uint8_t*    data         = nullptr;
-            size_t            size         = 0u;
-            bool              fallback_ran = false;
-            bool              fallback_ok  = false;
-        };
+SaveFailure PhysfsAsyncSaveSpool::LastFailure() const {
+    ScopedSrwShared lk(reinterpret_cast<SRWLOCK*>(&results_srw_storage_));
+    return last_failure_;
+}
 
-        struct SubmitUnwindGuard {
-            std::atomic<uint32_t>*           pending_ptr = nullptr;
-            std::shared_ptr<SyncFallbackCtx> fb_ctx;
+void PhysfsAsyncSaveSpool::RecordResult(const eng::save::SaveCommitResult& result) noexcept {
+    if (result.synchronous && !confirm_all_writes_) {
+        sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (!result.error && !result.synchronous) return;
+    try {
+        ScopedSrwExclusive lk(reinterpret_cast<SRWLOCK*>(&results_srw_storage_));
+        const auto it = std::find_if(failed_paths_.begin(), failed_paths_.end(), [&](const auto& failed) {
+            return CompareStringOrdinal(failed.c_str(), -1, result.target_path.c_str(), -1, TRUE) == CSTR_EQUAL;
+        });
+        if (result.error) {
+            if (it == failed_paths_.end()) failed_paths_.push_back(result.target_path);
+            last_failure_ = SaveFailure{result.sequence, result.error, result.target_path, result.recovery_path};
+        } else if (it != failed_paths_.end()) {
+            failed_paths_.erase(it);
+        }
+        unresolved_paths_.store(static_cast<uint32_t>(failed_paths_.size()), std::memory_order_release);
+    } catch (...) {
+        tracking_failed_.store(true, std::memory_order_release);
+    }
+    if (!result.error) return;
 
-            SubmitUnwindGuard(std::atomic<uint32_t>* p, std::shared_ptr<SyncFallbackCtx> c) noexcept
-                : pending_ptr(p), fb_ctx(std::move(c)) {}
-            SubmitUnwindGuard(const SubmitUnwindGuard&) = delete;
-            SubmitUnwindGuard& operator=(const SubmitUnwindGuard&) = delete;
-            SubmitUnwindGuard(SubmitUnwindGuard&&) = delete;
-            SubmitUnwindGuard& operator=(SubmitUnwindGuard&&) = delete;
-
-            ~SubmitUnwindGuard() noexcept {
-                if (!fb_ctx || !pending_ptr) return;
-                if (!fb_ctx->armed.load(std::memory_order_acquire)) return;
-                if (!fb_ctx->completed.exchange(true, std::memory_order_acq_rel)) {
-                    if (fb_ctx->in_submit.load(std::memory_order_acquire) &&
-                        GetCurrentThreadId() == fb_ctx->submit_tid) {
-                        fb_ctx->fallback_ran = true;
-                        fb_ctx->fallback_ok =
-                            WriteAtomicDirectW(fb_ctx->target_path, fb_ctx->data, fb_ctx->size);
-                    }
-                    pending_ptr->fetch_sub(1u, std::memory_order_release);
-                }
-            }
-        };
-
-        std::shared_ptr<SyncFallbackCtx> fb_ctx;
-        eng::save::SaveCommitRequest req{};
-        bool prepared = false;
+    char msg[256]{};
+    std::snprintf(msg, sizeof(msg),
+        "[SAVE] Commit %llu failed (Win32 %u). Original preserved. Next save to this path requires confirmation.",
+        static_cast<unsigned long long>(result.sequence), result.error);
+    OutputDebugStringA(msg);
+    OutputDebugStringW(result.target_path.c_str());
+    if (!result.recovery_path.empty()) OutputDebugStringW(result.recovery_path.c_str());
+    if (log_channel_ != eng::log::kInvalidChannel) {
         try {
-            fb_ctx = std::make_shared<SyncFallbackCtx>();
-            fb_ctx->submit_tid  = GetCurrentThreadId();
-            fb_ctx->target_path = h->target_path;
-            fb_ctx->data        = h->buf.data();
-            fb_ctx->size        = h->buf.size();
-
-            eng::save::ShardedSavePayload payload{};
-            payload.shards.resize(1u);
-
-            std::atomic<uint32_t>* pending_ptr = &pending_commits_;
-            auto unwind = std::make_shared<SubmitUnwindGuard>(pending_ptr, fb_ctx);
-
-            req.on_complete = [pending_ptr, fb_ctx, unwind](bool commit_ok, uint64_t) noexcept {
-                if (!fb_ctx->completed.exchange(true, std::memory_order_acq_rel)) {
-                    if (!commit_ok && fb_ctx->in_submit.load(std::memory_order_acquire) &&
-                        GetCurrentThreadId() == fb_ctx->submit_tid) {
-                        fb_ctx->fallback_ran = true;
-                        fb_ctx->fallback_ok =
-                            WriteAtomicDirectW(fb_ctx->target_path, fb_ctx->data, fb_ctx->size);
-                    }
-                    pending_ptr->fetch_sub(1u, std::memory_order_release);
+            eng::log::AppendLine(log_channel_, msg);
+            auto log_path = [&](const char* label, const std::wstring& path) {
+                char text[2048]{};
+                const int n = std::snprintf(text, sizeof(text), "[SAVE] %s ", label);
+                if (n > 0 && n < static_cast<int>(sizeof(text)) &&
+                    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, text + n,
+                                        static_cast<int>(sizeof(text)) - n, nullptr, nullptr)) {
+                    eng::log::AppendLine(log_channel_, text);
                 }
             };
+            log_path("Target", result.target_path);
+            if (!result.recovery_path.empty()) log_path("Recovery file", result.recovery_path);
+            eng::log::FlushAll();
+        } catch (...) {}
+    }
+}
 
-            payload.shards[0].bytes       = std::move(h->buf);
-            payload.shards[0].start_index = 0u;
-            payload.shards[0].end_index   = 1u;
-            req.target_path               = std::move(h->target_path);
-            req.payload                   = std::move(payload);
-            req.mode                      = eng::save::SaveCommitMode::AsyncBackground;
-            prepared                      = true;
-        } catch (...) {
-            prepared = false;
+bool PhysfsAsyncSaveSpool::TryCloseSpoolHandle(void* handle, int& out_ret) {
+    if (!handle || active_handles_.load(std::memory_order_acquire) == 0u) return false;
+    eng::save::SaveCommitRequest req{};
+    {
+        ScopedSrwExclusive lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
+        auto it = handles_.find(handle);
+        if (it == handles_.end()) return false;
+        auto& h = *it->second;
+        out_ret = 0;
+        if (h.closing) return true;
+        if (h.failed || h.needs_write) {
+            h.failed = h.restart_allowed = true;
+            h.pos = 0u;
+            std::vector<uint8_t>().swap(h.buf);
+            return true;
         }
+        try {
+            req.target_path = h.target_path;
+            req.payload.shards.resize(1u);
+            req.on_complete = [this](bool, uint64_t) noexcept {
+                pending_commits_.fetch_sub(1u, std::memory_order_release);
+            };
+        } catch (...) {
+            return true;
+        }
+        req.payload.shards[0].bytes = std::move(h.buf);
+        req.payload.shards[0].end_index = 1u;
+        h.closing = true;
+        pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
+    }
 
-        if (!prepared) {
-            sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
-            ok = WriteAtomicDirectW(h->target_path, h->buf.data(), h->buf.size());
-            if (ok) {
-                spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
-                spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
-            }
-        } else {
-            pending_commits_.fetch_add(1u, std::memory_order_acq_rel);
-            fb_ctx->armed.store(true, std::memory_order_release);
-            try {
-                ok = spool_.submit(std::move(req));
-            } catch (...) {
-                ok = false;
-            }
-            if (!ok) {
-                req.on_complete = nullptr;
-            }
-            fb_ctx->in_submit.store(false, std::memory_order_release);
-            if (ok) {
-                spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
-                spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+    const uint64_t nbytes = static_cast<uint64_t>(req.payload.shards[0].bytes.size());
+    req.mode = RequiresConfirmation(req.target_path) ? eng::save::SaveCommitMode::SyncDirect
+                                                    : eng::save::SaveCommitMode::AsyncBackground;
+    req.keep_recovery_file = true;
+    req.sync_if_worker_unavailable = true;
+    req.result_context = this;
+    req.on_result = [](void* owner, const eng::save::SaveCommitResult& result) noexcept {
+        static_cast<PhysfsAsyncSaveSpool*>(owner)->RecordResult(result);
+    };
+    eng::save::ShardedSavePayload retry;
+    const bool accepted = spool_.submit(std::move(req), &retry);
+    std::unique_ptr<SpoolWriteHandle> retired;
+    {
+        ScopedSrwExclusive lk(reinterpret_cast<SRWLOCK*>(&handles_srw_storage_));
+        auto it = handles_.find(handle);
+        if (it != handles_.end()) {
+            if (accepted) {
+                retired.reset(it->second);
+                handles_.erase(it);
+                active_handles_.fetch_sub(1u, std::memory_order_release);
             } else {
-                sync_fallbacks_.fetch_add(1u, std::memory_order_relaxed);
-                if (fb_ctx->fallback_ran && fb_ctx->fallback_ok) {
-                    ok = true;
-                    spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
-                    spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
-                }
+                auto& h = *it->second;
+                h.closing = false;
+                if (!retry.shards.empty()) h.buf = std::move(retry.shards[0].bytes);
+                else h.failed = true;
             }
         }
     }
-
-    out_ret = ok ? 1 : 0;
+    if (accepted) {
+        spooled_saves_.fetch_add(1u, std::memory_order_relaxed);
+        spooled_bytes_.fetch_add(nbytes, std::memory_order_relaxed);
+        out_ret = 1;
+    }
     return true;
 }
 
@@ -1051,6 +1031,8 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     should_barrier_path_      = cfg.should_barrier_path;
     should_barrier_wide_path_ = cfg.should_barrier_wide_path;
     is_bypass_active_         = cfg.is_bypass_active;
+    log_channel_              = cfg.log_channel;
+    confirm_all_writes_       = cfg.confirm_all_writes;
 
     void* p_open_write  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openWrite",      "?PHYSFS_openWrite@@");
     void* p_write_bytes = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",     "?PHYSFS_writeBytes@@");
@@ -1236,21 +1218,37 @@ bool PhysfsAsyncSaveSpool::InstallHooks(uintptr_t host_base, const PhysfsAsyncSa
     return true;
 }
 
-void PhysfsAsyncSaveSpool::FlushBarrier() noexcept {
-    if (pending_commits_.load(std::memory_order_acquire) != 0u) {
-        barrier_flushes_.fetch_add(1u, std::memory_order_relaxed);
-    }
-    spool_.barrier_flush();
+bool PhysfsAsyncSaveSpool::FlushBarrier() noexcept {
+    return FlushBarrierTimeout(INFINITE);
 }
 
 bool PhysfsAsyncSaveSpool::FlushBarrierTimeout(uint32_t timeout_ms) noexcept {
+    return WaitForCommits(timeout_ms) == SaveBarrierResult::Committed;
+}
+
+SaveBarrierResult PhysfsAsyncSaveSpool::WaitForCommits(uint32_t timeout_ms) noexcept {
     if (pending_commits_.load(std::memory_order_acquire) != 0u) {
         barrier_flushes_.fetch_add(1u, std::memory_order_relaxed);
     }
-    return spool_.barrier_flush_timeout(timeout_ms);
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    DWORD remaining = timeout_ms;
+    for (;;) {
+        if (!spool_.barrier_flush_timeout(remaining)) return SaveBarrierResult::NotDrained;
+        if (!HasPendingCommits()) break;
+        if (timeout_ms != INFINITE) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return SaveBarrierResult::NotDrained;
+            remaining = static_cast<DWORD>(deadline - now);
+        }
+        SwitchToThread();
+    }
+    if (tracking_failed_.load(std::memory_order_acquire) ||
+        unresolved_paths_.load(std::memory_order_acquire) != 0u) return SaveBarrierResult::Failed;
+    return SaveBarrierResult::Committed;
 }
 
 void PhysfsAsyncSaveSpool::Shutdown(bool process_terminating) noexcept {
+    stopped_.store(true, std::memory_order_release);
     active_.store(false, std::memory_order_release);
     if (registered_vfs_barrier_) {
         ckit::vfs::SetSaveGamesBarrierCallback(nullptr);
@@ -1299,6 +1297,10 @@ PhysfsAsyncSaveSpoolStats PhysfsAsyncSaveSpool::Stats() const noexcept {
     st.commits_submitted   = t.jobs_submitted;
     st.commits_completed   = t.jobs_completed;
     st.commits_failed      = t.jobs_failed;
+    st.last_failure_id     = t.last_failure_id;
+    st.last_error          = t.last_error;
+    st.unresolved_paths    = tracking_failed_.load(std::memory_order_acquire)
+                           ? UINT32_MAX : unresolved_paths_.load(std::memory_order_acquire);
     st.last_raw_bytes      = t.last_raw_bytes;
     st.last_handoff_us     = t.last_handoff_us;
     st.last_disk_commit_us = t.last_disk_commit_us;

@@ -55,3 +55,6 @@ jobs:
             -DENGINE_CORE_DIR="$PWD/engine_core" `
             -DTHIRD_PARTY_DIR="$PWD/eu4_deps/src/third_party"
           cmake --build build --config Release -- /m
+
+      - name: Run session_lifecycle regression
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error

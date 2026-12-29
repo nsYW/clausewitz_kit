@@ -144,6 +144,29 @@ void GovernorCore::Init(const GovernorPolicy& policy) {
     last_zero_hook_input_ms_bits_.store(0u, std::memory_order_relaxed);
 }
 
+void GovernorCore::PaceMainMenuFrame(double target_ms, double& last_present_ms) const noexcept {
+    if (target_ms <= 0.0) return;
+    double now_ms = NowMs();
+    if (last_present_ms > 0.0) {
+        const double elapsed_ms = now_ms - last_present_ms;
+        if (elapsed_ms >= 0.0 && elapsed_ms < target_ms) {
+            const double rem_ms = target_ms - elapsed_ms;
+            if (rem_ms > 2.0) {
+                const DWORD sleep_ms = static_cast<DWORD>(rem_ms - 1.5);
+                if (sleep_ms > 0u) {
+                    Sleep(sleep_ms);
+                }
+            }
+            for (;;) {
+                now_ms = NowMs();
+                if ((now_ms - last_present_ms) >= target_ms) break;
+                _mm_pause();
+            }
+        }
+    }
+    last_present_ms = now_ms;
+}
+
 double GovernorCore::NowMs() const noexcept {
     LARGE_INTEGER li{};
     QueryPerformanceCounter(&li);

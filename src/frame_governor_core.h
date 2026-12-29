@@ -178,6 +178,7 @@ public:
     void Init(const GovernorPolicy& policy);
 
     double NowMs() const noexcept;
+    void PaceMainMenuFrame(double target_ms, double& last_present_ms) const noexcept;
 
     void NotifySimActive() noexcept;
     void NotifySimActiveAt(double now_ms) noexcept;
